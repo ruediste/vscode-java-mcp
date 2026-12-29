@@ -1,0 +1,12 @@
+.github/**
+.vscode/**
+.vscode-test/**
+.vscode-test.mjs
+src/**
+test/**
+out/test/**
+**/*.map
+**/*.ts
+!node_modules/**
+tsconfig.json
+CLAUDE.md

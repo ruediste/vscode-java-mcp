@@ -1,0 +1,121 @@
+{
+  "name": "vscode-java-mcp",
+  "displayName": "Java MCP Bridge for Claude Code",
+  "description": "Exposes Java compiler diagnostics (JDT LS) and the VS Code Test Runner to Claude Code over a local MCP server.",
+  "version": "0.1.0",
+  "publisher": "ruediste",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ruediste/vscode-java-mcp.git"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Testing",
+    "AI"
+  ],
+  "keywords": [
+    "java",
+    "mcp",
+    "claude",
+    "diagnostics",
+    "junit"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "onLanguage:java",
+    "workspaceContains:**/*.java",
+    "workspaceContains:pom.xml",
+    "workspaceContains:build.gradle",
+    "workspaceContains:build.gradle.kts"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "vscodeJavaMcp.startServer",
+        "title": "Start MCP Server",
+        "category": "Java MCP"
+      },
+      {
+        "command": "vscodeJavaMcp.stopServer",
+        "title": "Stop MCP Server",
+        "category": "Java MCP"
+      },
+      {
+        "command": "vscodeJavaMcp.restartServer",
+        "title": "Restart MCP Server",
+        "category": "Java MCP"
+      },
+      {
+        "command": "vscodeJavaMcp.copyClaudeCommand",
+        "title": "Copy 'claude mcp add' Command",
+        "category": "Java MCP"
+      },
+      {
+        "command": "vscodeJavaMcp.writeMcpJson",
+        "title": "Write/Update Workspace .mcp.json",
+        "category": "Java MCP"
+      },
+      {
+        "command": "vscodeJavaMcp.showActions",
+        "title": "Show Actions",
+        "category": "Java MCP"
+      }
+    ],
+    "configuration": {
+      "title": "Java MCP Bridge",
+      "properties": {
+        "vscodeJavaMcp.port": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Port for the local MCP server (bound to 127.0.0.1 only). 0 reuses the last port of this workspace if it is free, otherwise picks a free one."
+        },
+        "vscodeJavaMcp.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the MCP server automatically when the extension activates."
+        },
+        "vscodeJavaMcp.requireAuth": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require a bearer token on every MCP request."
+        },
+        "vscodeJavaMcp.autoUpdateMcpJson": {
+          "type": "boolean",
+          "default": true,
+          "description": "When the server starts and the workspace .mcp.json already has a 'vscode-java' entry, update its URL and token."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "pretest": "npm run compile",
+    "test": "vscode-test",
+    "package": "vsce package",
+    "vscode:prepublish": "npm run compile",
+    "e2e": "npm run compile && node out/test/e2e/runE2E.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "^2.1.3",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "fast-xml-parser": "^5.12.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.20.8",
+    "@types/vscode": "1.100",
+    "@vscode/test-cli": "^0.0.16",
+    "@vscode/test-electron": "^4.0.0",
+    "@vscode/vsce": "^4.1.1",
+    "mocha": "^12.0.3",
+    "typescript": "^5.9.3"
+  }
+}
