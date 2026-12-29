@@ -66,20 +66,32 @@ In VS Code:
 
 ### Releasing
 
-`.github/workflows/publish.yml` runs on tags `v*`:
+`.github/workflows/publish.yml` always publishes the `version` from `package.json`. It runs on a push to the `release` branch or on a pushed tag `v*`:
 
-1. Checks that the tag matches `package.json`'s `version`.
+1. Checks the version:
+   - **Push to `release`:** fails if the tag `v<version>` already exists, so you must bump the version first.
+   - **Pushed tag:** fails if the tag doesn't match the version.
 2. Runs the tests and builds the `.vsix`.
 3. Publishes to the VS Code Marketplace and to Open VSX.
-4. Creates a GitHub release with the `.vsix` attached.
+4. Creates a GitHub release with the `.vsix` attached. For a branch push, this also creates the tag `v<version>` at the built commit.
 
 Each registry needs a repository secret. If one is missing, that registry is skipped with a warning.
 
 - `VSCE_PAT`: an Azure DevOps personal access token with the *Marketplace → Manage* scope, for the `ruediste` publisher.
 - `OVSX_PAT`: an Open VSX access token. The `ruediste` namespace must exist there.
 
+Release from a branch (the workflow creates the tag):
+
 ```bash
-npm version patch          # bumps package.json and creates the tag
+npm version patch --no-git-tag-version   # bumps package.json and package-lock.json
+git commit -am "Release $(node -p "require('./package.json').version")"
+git push origin main:release             # or merge main into release
+```
+
+Or with a tag:
+
+```bash
+npm version patch          # bumps the version, commits and tags
 git push --follow-tags
 ```
 
