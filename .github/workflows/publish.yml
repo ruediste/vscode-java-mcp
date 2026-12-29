@@ -10,7 +10,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write # create the tag and the GitHub release
+  id-token: write # Trusted Publishing to the VS Code Marketplace
 
 jobs:
   publish:
@@ -42,12 +43,9 @@ jobs:
       - run: xvfb-run -a npm test
       - run: npx vsce package --out vscode-java-mcp.vsix
 
+      # Needs a Trusted Publishing policy for this workflow file, see CONTRIBUTING.md.
       - name: Publish to VS Code Marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: |
-          if [ -z "$VSCE_PAT" ]; then echo "::warning::VSCE_PAT not set, skipping Marketplace"; exit 0; fi
-          npx vsce publish --packagePath vscode-java-mcp.vsix
+        run: npx vsce publish --oidc --packagePath vscode-java-mcp.vsix
 
       - name: Publish to Open VSX
         env:

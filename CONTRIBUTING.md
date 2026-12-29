@@ -133,11 +133,27 @@ The tag must match the version in `package.json`.
 
 ### One-time setup
 
-Add these as repository secrets (**Settings → Secrets and variables → Actions**). If one is missing, that registry is skipped with a warning and the GitHub release is still created.
+**VS Code Marketplace** (required, otherwise the workflow fails before it creates the release). The workflow uses [Trusted Publishing](https://code.visualstudio.com/api/working-with-extensions/publishing-extension), so there is no token to create or renew:
 
-| Secret | How to get it |
-| --- | --- |
-| `VSCE_PAT` | 1. Create the `ruediste` publisher at https://marketplace.visualstudio.com/manage.<br>2. Create an Azure DevOps personal access token with organization **All accessible organizations** and scope **Marketplace → Manage**. |
-| `OVSX_PAT` | 1. Sign in at https://open-vsx.org.<br>2. Create an access token.<br>3. Create the namespace once with `npx ovsx create-namespace ruediste -p <token>`. |
+1. Sign in at https://marketplace.visualstudio.com/manage and create the `ruediste` publisher.
+2. Open the publisher, select **Trusted Publishing**, expand **Create** and enter:
+
+   | Field | Value |
+   | --- | --- |
+   | Policy name | any, for example `github-release` |
+   | Repository owner | `ruediste` |
+   | Repository | `vscode-java-mcp` |
+   | Workflow | `publish.yml` |
+   | Environment | leave empty |
+
+3. Select **Create**.
+
+If you rename the workflow file or move the repository, update the policy.
+
+**Open VSX** (optional; without the secret, this registry is skipped with a warning):
+
+1. Sign in at https://open-vsx.org and create an access token at https://open-vsx.org/user-settings/tokens.
+2. Create the namespace once with `npx ovsx create-namespace ruediste -p <token>`.
+3. Add the token as the repository secret `OVSX_PAT` (**Settings → Secrets and variables → Actions**).
 
 You can also start the workflow manually from the Actions tab (`workflow_dispatch`). It then behaves like a branch push.
