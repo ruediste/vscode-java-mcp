@@ -59,6 +59,30 @@ xvfb-run -a npm test        # integration tests in a downloaded VS Code (drop xv
 npm run package             # builds the .vsix
 ```
 
+In VS Code:
+
+- Press F5 for **Run Extension** or **Run Extension (sample project)**. Both start `npm: watch` first.
+- To run and debug the integration tests from the Testing view, install the recommended *Extension Test Runner*.
+
+### Releasing
+
+`.github/workflows/publish.yml` runs on tags `v*`:
+
+1. Checks that the tag matches `package.json`'s `version`.
+2. Runs the tests and builds the `.vsix`.
+3. Publishes to the VS Code Marketplace and to Open VSX.
+4. Creates a GitHub release with the `.vsix` attached.
+
+Each registry needs a repository secret. If one is missing, that registry is skipped with a warning.
+
+- `VSCE_PAT`: an Azure DevOps personal access token with the *Marketplace → Manage* scope, for the `ruediste` publisher.
+- `OVSX_PAT`: an Open VSX access token. The `ruediste` namespace must exist there.
+
+```bash
+npm version patch          # bumps package.json and creates the tag
+git push --follow-tags
+```
+
 ### End-to-end check with the real Java tooling
 
 `npm run e2e -- <java-project> <extensions-dir>` starts VS Code on a Java project with the real Java extensions. It verifies that `run_java_tests` reports `passed: 1, failed: 1` and that `get_java_diagnostics` reports an injected compile error.

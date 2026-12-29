@@ -1,0 +1,45 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Run Extension",
+            "type": "extensionHost",
+            "request": "launch",
+            "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
+            "outFiles": ["${workspaceFolder}/out/**/*.js"],
+            "preLaunchTask": "npm: watch"
+        },
+        {
+            "name": "Run Extension (sample project)",
+            "type": "extensionHost",
+            "request": "launch",
+            "args": [
+                "--extensionDevelopmentPath=${workspaceFolder}",
+                "${workspaceFolder}/test/fixtures/sample-project"
+            ],
+            "outFiles": ["${workspaceFolder}/out/**/*.js"],
+            "preLaunchTask": "npm: watch"
+        },
+        {
+            "name": "E2E (real Java tooling)",
+            "type": "node",
+            "request": "launch",
+            "program": "${workspaceFolder}/out/test/e2e/runE2E.js",
+            "args": ["${input:e2eProject}", "${input:e2eExtensions}"],
+            "outFiles": ["${workspaceFolder}/out/**/*.js"],
+            "preLaunchTask": "npm: compile"
+        }
+    ],
+    "inputs": [
+        {
+            "id": "e2eProject",
+            "type": "promptString",
+            "description": "Java project with one passing and one failing JUnit test"
+        },
+        {
+            "id": "e2eExtensions",
+            "type": "promptString",
+            "description": "Extensions dir containing redhat.java, vscode-java-test and vscode-java-debug"
+        }
+    ]
+}
