@@ -7,7 +7,7 @@ import { registerDiagnosticsTool } from './tools/diagnostics';
 import { registerFormatTool } from './tools/format';
 import { cancelTestCall, registerTestRunnerTool } from './tools/testRunner';
 
-export const SERVER_VERSION = '0.2.1';
+export const SERVER_VERSION = '0.3.0';
 
 export interface McpServerOptions {
     port: number;

@@ -2,7 +2,7 @@
   "name": "vscode-java-mcp",
   "displayName": "Java MCP Bridge for AI agents",
   "description": "Gives AI agents such as Claude Code, GitHub Copilot, Codex, Gemini CLI and opencode access to Java compiler diagnostics, the test runner and the formatter of VS Code, over a local MCP server.",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "ruediste",
   "license": "MIT",
   "repository": {
