@@ -2,7 +2,7 @@
   "name": "vscode-java-mcp",
   "displayName": "Java MCP Bridge for Claude Code",
   "description": "Exposes Java compiler diagnostics (JDT LS) and the VS Code Test Runner to Claude Code over a local MCP server.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "ruediste",
   "license": "MIT",
   "repository": {
