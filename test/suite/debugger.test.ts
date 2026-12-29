@@ -1,5 +1,5 @@
 import * as assert from 'node:assert';
-import { toBinaryName } from '../../src/tools/debugger';
+import { firstLineWithCode, toBinaryName } from '../../src/tools/debugger';
 import { summarizeStack } from '../../src/tools/debugState';
 import { relevantAnnotations, removalRange } from '../../src/tools/deleteSymbol';
 import { rankTypeName, typeFilter } from '../../src/tools/navigation';
@@ -55,5 +55,18 @@ suite('debugger, deletion and type search', () => {
             names.sort((a, b) => rankTypeName(a, 'List') - rankTypeName(b, 'List')),
             ['List', 'list', 'ListIterator', 'ArrayList', 'XListener'],
         );
+    });
+
+    test('finds the first line where the debugger can stop', () => {
+        const first = (...body: string[]) => firstLineWithCode(['void m() {', ...body, '}'], 0);
+        for (const line of ['return x;', 'throw e;', 'foo.bar();', 'int x = 1;', 'try (var x = open()) {', 'outer: for (;;) {', 'x++;', 'builder', 'if (a) {', '}']) {
+            assert.strictEqual(first(line), 1, line);
+        }
+        for (const line of ['', '  try {', 'do {', '{', 'int x;', 'final List<Map<A, B>> x, y;', 'int[] a;', 'outer:', 'synchronized (a.b()) {', '@Nonnull']) {
+            assert.strictEqual(first(line, 'x++;'), 2, line);
+        }
+        assert.strictEqual(first('class A {', 'int m() {', 'return 1;', '}', '}', 'x++;'), 6);
+        assert.strictEqual(first('final class A', '{', '}', 'record B(int x) {}', 'x++;'), 5);
+        assert.strictEqual(first(), 1);
     });
 });

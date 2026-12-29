@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { DebuggedTests } from './debugTestResult';
 import { JAVA_EXTENSION } from './javaExtension';
 
 /**
@@ -37,6 +38,18 @@ export class JavaDebugSession {
     /** Classes that were replaced in the running program, and problems with it, since they were last reported. */
     replacedClasses: string[] = [];
     replaceProblems: string[] = [];
+    /** The thread that was shown to the agent last. */
+    currentThread?: number;
+    /** Why the program could not be started. */
+    startError?: string;
+    /** Process of a program that was started by the debugger. */
+    processId?: number;
+    /** An expression that did not finish in time. The debugger answers almost nothing until it does. */
+    hanging?: string;
+    /** Set if the session runs tests. */
+    tests?: DebuggedTests;
+    /** The last exception that was reported to the agent. */
+    lastException?: string;
     private output = '';
 
     constructor(
@@ -60,8 +73,9 @@ export class JavaDebugSession {
         return result;
     }
 
+    /** The thread to work with if the agent does not name one. */
     get lastStop(): Stop | undefined {
-        return [...this.stops.values()].pop();
+        return this.stops.get(this.currentThread ?? -1) ?? [...this.stops.values()].pop();
     }
 }
 
@@ -72,6 +86,7 @@ interface DapMessage {
     command?: string;
     request_seq?: number;
     success?: boolean;
+    message?: string;
     arguments?: any;
     body?: any;
 }
@@ -164,7 +179,7 @@ async function sendDebugSettings(types?: string[]): Promise<void> {
     await vscode.commands.executeCommand('java.execute.workspaceCommand', 'vscode.java.updateDebugSettings', JSON.stringify(value));
 }
 
-export const ALL_EXCEPTIONS = ['java.lang.RuntimeException', 'java.lang.AssertionError'];
+export const ALL_EXCEPTIONS = ['java.lang.RuntimeException', 'java.lang.Error'];
 export const UNCAUGHT = 'uncaught';
 
 const exceptionFilters = () => (exceptionTypes.includes(UNCAUGHT) ? ['uncaught'] : exceptionTypes.length ? ['caught', 'uncaught'] : []);
@@ -186,6 +201,11 @@ async function applyExceptionTypes(): Promise<void> {
 }
 
 export function addAgentBreakpoints(breakpoints: vscode.Breakpoint[]): void {
+    // A new breakpoint replaces the one in the same place.
+    const key = (b: vscode.Breakpoint) =>
+        b instanceof vscode.SourceBreakpoint ? `${b.location.uri} ${b.location.range.start.line}` : b instanceof vscode.FunctionBreakpoint ? b.functionName : b.id;
+    const keys = breakpoints.map(key);
+    removeAgentBreakpoints([...agentBreakpoints].filter(b => keys.includes(key(b))));
     breakpoints.forEach(b => agentBreakpoints.add(b));
     vscode.debug.addBreakpoints(breakpoints);
 }
@@ -194,6 +214,8 @@ export function removeAgentBreakpoints(breakpoints: readonly vscode.Breakpoint[]
     breakpoints.forEach(b => agentBreakpoints.delete(b));
     vscode.debug.removeBreakpoints(breakpoints);
 }
+
+export const hasAgentBreakpoints = () => agentBreakpoints.size > 0;
 
 export const isAgentBreakpoint = (b: vscode.Breakpoint) => [...agentBreakpoints].some(a => a.id === b.id);
 
@@ -251,6 +273,9 @@ function createTracker(session: JavaDebugSession, stepFilter: string[]): vscode.
         },
         onDidSendMessage(m: DapMessage) {
             if (m.type === 'response' && m.request_seq !== undefined) {
+                if ((m.command === 'launch' || m.command === 'attach') && m.success === false) {
+                    session.startError = m.message ?? m.body?.error?.format ?? 'unknown reason';
+                }
                 if (m.command === 'redefineClasses') {
                     session.replacedClasses.push(...(m.body?.changedClasses ?? []));
                 }
@@ -278,6 +303,8 @@ function createTracker(session: JavaDebugSession, stepFilter: string[]): vscode.
                 if (!session.stops.has(m.body.threadId)) {
                     session.stops.set(m.body.threadId, { threadId: m.body.threadId, reason: m.body.reason });
                 }
+            } else if (m.event === 'processid' && session.vs.configuration.request === 'launch' && m.body?.processId > 0) {
+                session.processId = m.body.processId;
             } else if (m.event === 'continued') {
                 if (m.body?.allThreadsContinued) {
                     session.stops.clear();

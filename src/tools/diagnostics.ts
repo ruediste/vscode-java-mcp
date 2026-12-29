@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
-import { updateDiagnostics } from './javaBuild';
+import { describeProblems, updateDiagnostics } from './javaBuild';
 import { resolveFilePath } from './paths';
 
 export type SeverityFilter = 'error' | 'warning' | 'all';
@@ -156,7 +156,7 @@ export function registerDiagnosticsTool(server: McpServer): void {
         },
         async ({ filePath, severity, source, maxResults, changedFiles, timeoutSeconds }) => {
             const files = [...changedFiles, ...(filePath ? [filePath] : [])].map(resolveFilePath);
-            const note = await updateDiagnostics(files, timeoutSeconds * 1000);
+            const note = [await updateDiagnostics(files, timeoutSeconds * 1000), describeProblems(files)].filter(Boolean).join(' ');
             const report: DiagnosticsReport = collectJavaDiagnostics(vscode.languages.getDiagnostics(), {
                 filePath,
                 severity,

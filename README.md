@@ -110,7 +110,12 @@ Agents should pass the files they have edited in `changedFiles`. The tool then w
 
 On Linux, VS Code misses changes in nested folders that are created at once, as for a new package. The extension watches such folders itself, and tells VS Code and the Java language server about the changes.
 
-If the result may be incomplete, for example because the build takes longer than `timeoutSeconds` (default 60), the `note` field says so.
+If the result may be incomplete, the `note` field says so. This is the case if:
+
+- the build takes longer than `timeoutSeconds` (default 60).
+- the Java language server has started less than half a minute ago.
+- a changed file is not in the workspace that is open in VS Code, for example in another Git worktree. Such files are not compiled.
+- VS Code doesn't report changes of a file, for example because of `files.watcherExclude`.
 
 ## Running single tests
 
@@ -164,11 +169,13 @@ The debugging tools let an agent look at what really happens instead of guessing
 | a program | `mainClass`, optionally with `args`, `vmArgs` and `env` |
 | a running JVM, started with `-agentlib:jdwp=...` | `attach` with the `port` |
 
-- **Failing tests:** without breakpoints, a debugged test stops where the exception is thrown. So `{"filePath": ".../OrderTest.java", "testName": "addsTax", "endSession": true}` shows the variables at the failure in one call.
-- **Breakpoints** are set on a line or on a method (`Foo#bar`), and can have a condition, a hit count, or a message to print instead of stopping. `stopOnExceptions` stops at exceptions by class name. Exceptions that are thrown and handled inside of libraries are skipped.
+- **Failing tests:** without breakpoints, a debugged test stops where the exception is thrown. So `{"filePath": ".../OrderTest.java", "testName": "addsTax", "endSession": true}` shows the variables at the failure in one call. By default, it stops at every `RuntimeException` and `Error`.
+- **Test results:** when a debugged test has ended, `testResult` says whether it passed. If it failed and the debugger did not stop at the cause, for example a checked exception, the failed test is run again without the debugger to return the message and the stack trace.
+- **Breakpoints** are set on a line or on a method (`Foo#bar`), and can have a condition, a hit count, or a message to print instead of stopping. `stopOnExceptions` stops at exceptions by class name. Exceptions that are thrown and handled inside of libraries are skipped. A condition can't be combined with a hit count or a message.
 - **Stepping:** `continue_java_debugging` continues, steps, runs to a line or pauses. With `count`, it repeats that and returns the expressions for each stop, for example for all iterations of a loop. Stepping into a method skips the classes of the JDK.
-- **Changing the code:** when `continue_java_debugging` gets `changedFiles`, it compiles them and replaces the classes in the running program first. A changed method that is being executed starts again. `restartFrame` goes back to the start of any method on the stack, so an agent can fix the code and repeat a failing test in the same session. Side effects of the first run stay.
-- **Variables** are shown with one level of fields by default. `depth` shows more. `get_java_debug_state` returns the variables of other stack frames and evaluates more expressions.
+- **Threads:** only the threads that reach a breakpoint stop, the others keep running. Steps stay in their thread, and `continue` shows threads that are already stopped one after the other.
+- **Changing the code:** when `continue_java_debugging` gets `changedFiles`, it compiles them and replaces the classes in the running program first. A changed method that is being executed starts again. `restartFrame` goes back to the start of any method on the stack, so an agent can fix the code and repeat a failing test in the same session. Side effects of the first run stay. Java can only replace the bodies of methods: new or removed methods, fields and lambdas need a new start.
+- **Variables** are shown with one level of fields by default. `depth` shows more. `get_java_debug_state` returns the variables of other stack frames and evaluates more expressions. An expression that never ends is given up after 15 seconds, and its thread stays blocked until the session ends.
 
 The sessions are normal VS Code sessions. You see where the program is stopped and can step yourself, and the agent can also inspect a session that you have started. An agent doesn't start a new session while you are debugging, unless it asks for that explicitly.
 

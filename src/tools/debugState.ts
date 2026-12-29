@@ -45,20 +45,36 @@ const FRAME_CHUNK = 40;
 const MAX_LISTED_FRAMES = 25;
 const MAX_OUTPUT = 4000;
 
+export function checkNotHanging(session: JavaDebugSession): void {
+    if (session.hanging) {
+        throw new Error(`The expression '${session.hanging}' is still being evaluated and can't be aborted. End the session with stop_java_debugging.`);
+    }
+}
+
 /** Sends a request to the debugger. It can hang, for example when an evaluated method waits for another thread. */
 export async function request<T>(session: JavaDebugSession, command: string, args: object, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+    checkNotHanging(session);
+    return withTimeout(session.vs.customRequest(command, args) as Promise<T>, timeoutMs);
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout?: () => void): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`The debugger did not answer within ${timeoutMs / 1000}s.`)), timeoutMs);
+        timer = setTimeout(() => {
+            onTimeout?.();
+            reject(new Error(`The debugger did not answer within ${timeoutMs / 1000}s.`));
+        }, timeoutMs);
     });
     try {
-        return await Promise.race([session.vs.customRequest(command, args) as Promise<T>, timeout]);
+        return await Promise.race([promise, timeout]);
     } finally {
         clearTimeout(timer);
     }
 }
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+class NotStoppedError extends Error {}
 
 /** The file of a frame, if it belongs to the workspace. */
 export function workspaceFile(frame: Frame): string | undefined {
@@ -70,7 +86,12 @@ export function workspaceFile(frame: Frame): string | undefined {
 async function loadStack(session: JavaDebugSession, threadId: number): Promise<{ frames: Frame[]; total: number }> {
     const frames: Frame[] = [];
     for (;;) {
-        const { stackFrames, totalFrames } = await request<{ stackFrames: Frame[]; totalFrames?: number }>(session, 'stackTrace', { threadId, startFrame: frames.length, levels: FRAME_CHUNK }, STACK_TIMEOUT_MS);
+        const args = { threadId, startFrame: frames.length, levels: FRAME_CHUNK };
+        const result = await request<{ stackFrames: Frame[]; totalFrames?: number } | undefined>(session, 'stackTrace', args, STACK_TIMEOUT_MS);
+        if (!result?.stackFrames) {
+            throw new NotStoppedError(`The thread ${threadId} is not stopped any more.`);
+        }
+        const { stackFrames, totalFrames } = result;
         frames.push(...stackFrames);
         const total = Math.max(totalFrames ?? 0, frames.length);
         if (stackFrames.length < FRAME_CHUNK || frames.length >= Math.min(total, MAX_FRAMES) || frames.some(workspaceFile)) {
@@ -173,12 +194,22 @@ class VariableReader {
     }
 }
 
+/** An expression can return an exception, or throw it; the debugger does not tell the difference. */
+const THROWABLE = /(?:Exception|Error)$/;
+
 export async function evaluateAll(session: JavaDebugSession, expressions: string[], frameId: number | undefined, depth: number): Promise<Evaluated> {
     const result: Evaluated = {};
     for (const expression of expressions) {
         try {
-            const value = await request<Omit<Variable, 'name' | 'value'> & { result: string }>(session, 'evaluate', { expression, frameId, context: 'repl' });
-            result[expression] = await new VariableReader(session).describe({ ...value, name: '', value: value.result }, Math.max(depth, 1));
+            checkNotHanging(session);
+            const evaluation = session.vs.customRequest('evaluate', { expression, frameId, context: 'repl' }) as Promise<Omit<Variable, 'name' | 'value'> & { result: string }>;
+            const value = await withTimeout(evaluation, REQUEST_TIMEOUT_MS, () => {
+                session.hanging = expression;
+                const finished = () => (session.hanging = undefined);
+                evaluation.then(finished, finished);
+            });
+            const described = await new VariableReader(session).describe({ ...value, name: '', value: value.result }, depth);
+            result[expression] = THROWABLE.test(value.type ?? '') ? `Threw or returned: ${described}` : described;
         } catch (err) {
             result[expression] = `Error: ${messageOf(err)}`;
         }
@@ -208,14 +239,17 @@ export async function waitForStop(
     done: () => boolean,
     timeoutMs: number,
     stop: AbortSignal,
+    /** Which stops to wait for. */
+    accept: (s: Stop) => boolean = () => true,
 ): Promise<{ session: JavaDebugSession; at: StoppedAt } | undefined> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-        const session = await waitUntil(() => candidates().find(s => s.stops.size) ?? (done() ? 'done' : undefined), deadline - Date.now(), stop);
+        const session = await waitUntil(() => candidates().find(s => [...s.stops.values()].some(accept)) ?? (done() ? 'done' : undefined), deadline - Date.now(), stop);
         if (!session || session === 'done') {
             return undefined;
         }
-        const last = session.lastStop;
+        const accepted = [...session.stops.values()].filter(accept);
+        const last = accepted.find(s => s.threadId === session.currentThread) ?? accepted[0];
         if (!last) {
             continue;
         }
@@ -225,6 +259,10 @@ export async function waitForStop(
         } catch (err) {
             // The user can continue at the same time.
             if (session.ended || session.stops.get(last.threadId) !== last) {
+                continue;
+            }
+            if (err instanceof NotStoppedError) {
+                session.stops.delete(last.threadId);
                 continue;
             }
             throw err;
@@ -258,6 +296,18 @@ export function describeOutput(session: JavaDebugSession): { output?: string } {
     return { output: output.length > MAX_OUTPUT ? `... (${output.length - MAX_OUTPUT} characters omitted)\n${output.slice(-MAX_OUTPUT)}` : output };
 }
 
+export async function describeException(session: JavaDebugSession, stop: Stop): Promise<{ exception?: string }> {
+    if (stop.reason !== 'exception') {
+        return {};
+    }
+    const exception = await request<{ exceptionId: string; description?: string }>(session, 'exceptionInfo', { threadId: stop.threadId }).then(
+        info => shorten(info.description?.replace(/^"|"$/g, '') || info.exceptionId, 2000),
+        messageOf,
+    );
+    session.lastException = exception;
+    return { exception };
+}
+
 /** Everything an agent needs to know about a stop. */
 export async function describeStop(session: JavaDebugSession, at: StoppedAt, options: StateOptions): Promise<object> {
     const index = options.frame ?? Math.max(at.own, 0);
@@ -269,20 +319,15 @@ export async function describeStop(session: JavaDebugSession, at: StoppedAt, opt
     if (!frame) {
         throw new Error(`There is no frame #${index}. The stack has ${at.total} frames.`);
     }
-    let exception: string | undefined;
-    if (at.stop.reason === 'exception') {
-        exception = await request<{ exceptionId: string; description?: string }>(session, 'exceptionInfo', { threadId: at.stop.threadId }).then(
-            info => shorten(info.description?.replace(/^"|"$/g, '') || info.exceptionId, 2000),
-            messageOf,
-        );
-    }
+    const exception = await describeException(session, at.stop);
     const line = await lineText(frame);
     const variables = await new VariableReader(session).locals(frame.id, options.depth).catch(messageOf);
     const evaluated = options.evaluate.length ? await evaluateAll(session, options.evaluate, frame.id, options.depth) : undefined;
+    session.currentThread = at.stop.threadId;
     const others = [...session.stops.keys()].filter(id => id !== at.stop.threadId);
     return {
         reason: at.stop.reason,
-        ...(exception ? { exception } : {}),
+        ...exception,
         location: describeFrame(frame),
         ...(line ? { line } : {}),
         threadId: at.stop.threadId,

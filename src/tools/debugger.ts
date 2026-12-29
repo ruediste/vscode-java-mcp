@@ -10,6 +10,7 @@ import {
     ALL_EXCEPTIONS,
     cleanUp,
     getExceptions,
+    hasAgentBreakpoints,
     isAgentBreakpoint,
     removeAgentBreakpoints,
     setExceptions,
@@ -19,16 +20,20 @@ import {
     type JavaDebugSession,
     type Stop,
 } from './debugSessions';
-import { describeOutput, describeStop, evaluateAll, locationOf, readStop, request, waitForStop, workspaceFile, type Evaluated, type StoppedAt } from './debugState';
-import { withDocuments } from './documents';
+import { checkNotHanging, describeException, describeOutput, describeStop, evaluateAll, locationOf, readStop, request, waitForStop, workspaceFile, type Evaluated, type StoppedAt } from './debugState';
+import { debuggedTestResult, type DebuggedTests } from './debugTestResult';
+import { collectJavaDiagnostics } from './diagnostics';
+import { readFileText, withDocuments } from './documents';
 import { updateDiagnostics } from './javaBuild';
 import { JAVA_TEST_EXTENSION } from './javaExtension';
 import { resolveFilePath } from './paths';
+import { enclosingDeclaration } from './navigation';
 import { prepareJavaServer, toolResult } from './refactoring';
 import { matchTestNames } from './singleTests';
-import { findType, isType, qualifiedName, resolveSymbol } from './symbols';
-import { isIdentifier, parseSymbol } from './symbolSpec';
+import { documentSymbols, findType, isType, qualifiedName, resolveSymbol } from './symbols';
+import { isIdentifier, parseMember, parseSymbol } from './symbolSpec';
 import { discoverNewTests, testPathsInFile } from './testDiscovery';
+import { blankCommentsAndStrings } from './textEdits';
 
 const DEBUG_EXTENSION = 'vscjava.vscode-java-debug';
 /** VS Code's TestRunProfileKind for debugging, as used by its commands. */
@@ -38,6 +43,7 @@ const RESUME_TIMEOUT_MS = 1500;
 const VERIFY_TIMEOUT_MS = 5000;
 const PAUSE_TIMEOUT_MS = 2000;
 const REENTER_TIMEOUT_MS = 2000;
+const REENTER_OTHERS_TIMEOUT_MS = 500;
 const REPLACE_TIMEOUT_MS = 30_000;
 const BUILD_TIMEOUT_MS = 60_000;
 const MAX_PAUSED_THREADS = 40;
@@ -49,9 +55,9 @@ const breakpointInput = z.object({
         .string()
         .optional()
         .describe("Instead of a line: a method to stop at when it is entered, such as 'com.acme.Foo#bar' or 'Foo#bar(String)'. Methods of libraries are possible too."),
-    condition: z.string().optional().describe("Java expression; stop only if it is true, e.g. 'id == 42 && name != null'."),
+    condition: z.string().optional().describe("Java expression; stop only if it is true, e.g. 'id == 42 && name != null'. Can't be combined with hitCount or logMessage."),
     hitCount: z.number().int().min(1).optional().describe('Stop only at the n-th time.'),
-    logMessage: z.string().optional().describe("Print this instead of stopping, e.g. 'id is {id}'. The text is returned in output."),
+    logMessage: z.string().optional().describe("Print this instead of stopping, e.g. 'id is {id}'. An invalid expression makes the message empty. The text is returned in output."),
 });
 
 type BreakpointInput = z.infer<typeof breakpointInput>;
@@ -65,7 +71,7 @@ const depthInput = z.number().int().min(0).max(5).default(1).describe('How many 
 const exceptionsInput = z
     .array(z.string().min(1))
     .describe(
-        "Exceptions to stop at when they are thrown: qualified class names, which include subclasses; '*' for all RuntimeExceptions and AssertionErrors; or 'uncaught' for those that nothing catches. " +
+        "Exceptions to stop at when they are thrown: qualified class names, which include subclasses; '*' for all RuntimeExceptions and Errors, including failed assertions; or 'uncaught' for those that nothing catches. " +
             'Exceptions without any code of the workspace on the stack are skipped.',
     );
 const sessionInput = z.string().optional().describe('Id of the session, as returned by other tools. Only needed if there are several.');
@@ -78,19 +84,57 @@ export function toBinaryName(name: string): string {
     return packageAndTop + nested.replace(/\./g, '$');
 }
 
+const LOCAL_TYPE = /^\s*(?:(?:final|abstract|static|sealed|strictfp)\s+)*(?:class|enum|interface|record)\s+\w/;
+
+/** The first line in the body of a method where the debugger can stop. */
+export function firstLineWithCode(code: string[], open: number): number {
+    for (let i = open + 1; i < code.length; i++) {
+        if (LOCAL_TYPE.test(code[i])) {
+            let depth = 0;
+            do {
+                depth += (code[i].match(/\{/g)?.length ?? 0) - (code[i].match(/\}/g)?.length ?? 0);
+            } while ((depth > 0 || !code[i].includes('}')) && ++i < code.length);
+        } else if (!WITHOUT_CODE.test(code[i])) {
+            return i;
+        }
+    }
+    return code.length - 1;
+}
+
+/** Lines in a method body that are not compiled to anything: 'try {', annotations and declarations without a value. */
+const WITHOUT_CODE = /^\s*(?:(?:try|do|synchronized\s*\(.*\)|\w+\s*:)?\s*\{?|@\w+|(?!return\b|throw\b|yield\b|break\b|continue\b)(?:final\s+)?[\w.]+(?:\s*<[^()=;]*>)?(?:\s*\[\s*\])*\s+\w+(?:\s*,\s*\w+)*\s*;)\s*$/;
+
+async function checkExists(file: string): Promise<void> {
+    await vscode.workspace.fs.stat(vscode.Uri.file(file)).then(undefined, () => {
+        throw new Error(`The file does not exist: ${file}`);
+    });
+}
+
 async function toBreakpoint(input: BreakpointInput): Promise<vscode.Breakpoint> {
     const hitCondition = input.hitCount?.toString();
     const at = (uri: vscode.Uri, line: number) =>
         new vscode.SourceBreakpoint(new vscode.Location(uri, new vscode.Position(line, 0)), true, input.condition, hitCondition, input.logMessage);
+
+    const inMethod = (type: string, method: string) => {
+        const name = method === type.slice(type.lastIndexOf('.') + 1) ? '<init>' : method;
+        return new vscode.FunctionBreakpoint(`${toBinaryName(type)}#${name}`, true, input.condition, hitCondition, input.logMessage);
+    };
+    // The debugger ignores one of the two.
+    if (input.condition && (input.logMessage || hitCondition)) {
+        throw new Error('The debugger can\'t combine condition with hitCount or logMessage. For a message, the condition can be part of it: \'{i > 7 ? "big " + i : ""}\'.');
+    }
 
     if (!input.symbol) {
         if (!input.filePath || !input.line) {
             throw new Error('A breakpoint needs either filePath and line, or symbol.');
         }
         const uri = vscode.Uri.file(resolveFilePath(input.filePath));
-        await vscode.workspace.fs.stat(uri).then(undefined, () => {
-            throw new Error(`The file does not exist: ${uri.fsPath}`);
-        });
+        await checkExists(uri.fsPath);
+        const code = blankCommentsAndStrings(await readFileText(uri)).split(/\r\n|\r|\n/);
+        if (!code[input.line - 1]?.trim()) {
+            const text = input.line > code.length ? `the file has only ${code.length} lines` : 'the line is empty or a comment';
+            throw new Error(`There is no code to stop at in ${uri.fsPath}:${input.line}: ${text}.`);
+        }
         return at(uri, input.line - 1);
     }
     const { symbol } = input;
@@ -101,15 +145,28 @@ async function toBreakpoint(input: BreakpointInput): Promise<vscode.Breakpoint> 
     if (!input.filePath) {
         const type = await findType(spec.type);
         if (type.location.uri.scheme !== 'file') {
-            const binaryName = toBinaryName(qualifiedName(type));
-            return new vscode.FunctionBreakpoint(`${binaryName}#${spec.member}`, true, input.condition, hitCondition, input.logMessage);
+            return inMethod(qualifiedName(type), spec.member!);
         }
     }
     const { doc, position, declaration } = await resolveSymbol({ symbol, filePath: input.filePath });
     if (!declaration || isType(declaration) || !declaration.name.includes('(')) {
         throw new Error(`Breakpoints can only be set on methods and lines, not on '${symbol}'.`);
     }
-    return at(doc.uri, position.line);
+    // The debugger doesn't find methods of nested classes by their header, so stop at the first line of the body.
+    const code = blankCommentsAndStrings(doc.getText(new vscode.Range(position, declaration.range.end))).split(/\r\n|\r|\n/);
+    const open = code.findIndex(l => l.includes('{'));
+    if (open < 0) {
+        throw new Error(`${symbol} is abstract or native, so there is no code to stop at. Set the breakpoint in an implementation.`);
+    }
+    if (!code[open].slice(code[open].indexOf('{') + 1).trim()) {
+        return at(doc.uri, position.line + firstLineWithCode(code, open));
+    }
+    const [types] = enclosingDeclaration(await documentSymbols(doc.uri), position)!.split('#');
+    if (!types.includes('.')) {
+        return at(doc.uri, position.line);
+    }
+    const packageName = /^\s*package\s+([\w.]+)\s*;/m.exec(blankCommentsAndStrings(doc.getText()))?.[1];
+    return inMethod(packageName ? `${packageName}.${types}` : types, parseMember(declaration.name).name);
 }
 
 const toBreakpoints = (inputs: BreakpointInput[]) =>
@@ -122,12 +179,24 @@ const toBreakpoints = (inputs: BreakpointInput[]) =>
         return result;
     });
 
+/** Checks the names of exceptions and completes them with their package. The debugger ignores unknown ones. */
+async function resolveExceptions(names: string[]): Promise<string[]> {
+    const result: string[] = [];
+    for (const name of names.map(n => n.trim())) {
+        result.push(name === '*' || name === UNCAUGHT ? name : toBinaryName(qualifiedName(await findType(name))));
+    }
+    return result;
+}
+
 const isSource = (b: vscode.Breakpoint): b is vscode.SourceBreakpoint => b instanceof vscode.SourceBreakpoint;
+
+/** 'a.Foo$Bar#<init>' to 'a.Foo.Bar#Bar', like agents write it. */
+const toSymbol = (functionName: string) => functionName.replace(/([\w]+)#<init>$/, '$1#$1').replace(/\$/g, '.');
 
 function describeBreakpoint(b: vscode.Breakpoint): Record<string, unknown> {
     const where = isSource(b)
         ? { filePath: b.location.uri.fsPath, line: b.location.range.start.line + 1 }
-        : { symbol: b instanceof vscode.FunctionBreakpoint ? b.functionName : b.id };
+        : { symbol: b instanceof vscode.FunctionBreakpoint ? toSymbol(b.functionName) : b.id };
     return {
         ...where,
         ...(b.condition ? { condition: b.condition } : {}),
@@ -161,9 +230,31 @@ interface ReportOptions {
     frame?: number;
 }
 
+/** The debugger also stops if a condition can't be evaluated, without saying so. */
+async function checkConditions(session: JavaDebugSession, at: StoppedAt): Promise<{ conditionError?: string }> {
+    const [top] = at.frames;
+    if (!top || !at.stop.reason.endsWith('breakpoint')) {
+        return {};
+    }
+    const file = workspaceFile(top);
+    const [, type, method] = /([\w$]+)(?:<.*>)?\.([\w$]+|<init>)\(/.exec(top.name) ?? [];
+    const isHit = (b: vscode.Breakpoint) =>
+        isSource(b)
+            ? b.location.uri.fsPath === file && b.location.range.start.line === top.line - 1
+            : b instanceof vscode.FunctionBreakpoint && !!method && `.${b.functionName}`.endsWith(`.${type}#${method}`);
+    const conditions = vscode.debug.breakpoints.filter(b => b.condition && isAgentBreakpoint(b) && isHit(b)).map(b => b.condition!);
+    if (!conditions.length) {
+        return {};
+    }
+    const evaluated = await evaluateAll(session, conditions, top.id, 0);
+    const broken = Object.entries(evaluated).filter(([, value]) => !/^(?:true|false)$/.test(value));
+    return broken.length ? { conditionError: `The program stops here every time, because a condition can't be used: ${broken.map(([c, v]) => `${c} => ${v}`).join('; ')}` } : {};
+}
+
 async function report(session: JavaDebugSession, at: StoppedAt | undefined, options: ReportOptions): Promise<object> {
     const status = at ? 'stopped' : session.ended ? 'ended' : 'running';
-    const state = at ? await describeStop(session, at, options) : {};
+    const state = at ? { ...(await describeStop(session, at, options)), ...(await checkConditions(session, at)) } : {};
+    const tests = status === 'ended' && session.tests ? await debuggedTestResult(session.tests, session.lastException) : {};
     const skipped = session.skippedExceptions;
     session.skippedExceptions = 0;
     return {
@@ -172,7 +263,9 @@ async function report(session: JavaDebugSession, at: StoppedAt | undefined, opti
         ...state,
         ...describeOutput(session),
         ...(at ? {} : unverified(session)),
+        ...(status === 'running' && session.stops.size ? { stoppedThreads: [...session.stops.keys()] } : {}),
         ...(skipped ? { skippedLibraryExceptions: skipped } : {}),
+        ...tests,
     };
 }
 
@@ -216,7 +309,7 @@ interface StartInput {
 }
 
 /** Prepares the start. Returns a function that resolves when VS Code is done with starting, or with the test run. */
-async function prepareStart(input: StartInput, stop: AbortSignal): Promise<() => Promise<string | undefined>> {
+async function prepareStart(input: StartInput, stop: AbortSignal): Promise<{ start: () => Promise<string | undefined>; tests?: { file: string; ids: string[] } }> {
     if (input.filePath) {
         if (!vscode.extensions.getExtension(JAVA_TEST_EXTENSION)) {
             throw new Error(`Debugging tests requires the Test Runner for Java extension (${JAVA_TEST_EXTENSION}).`);
@@ -225,6 +318,7 @@ async function prepareStart(input: StartInput, stop: AbortSignal): Promise<() =>
         if (!file.endsWith('.java')) {
             throw new Error('filePath must be the .java file with the test.');
         }
+        await checkExists(file);
         await discoverNewTests(file, stop);
         const paths = await testPathsInFile(file);
         if (!paths.length) {
@@ -235,13 +329,17 @@ async function prepareStart(input: StartInput, stop: AbortSignal): Promise<() =>
             const last = (p: string[]) => p[p.length - 1];
             const { matched, unknown } = matchTestNames(paths.map(last), [input.testName]);
             if (unknown.length) {
-                throw new Error(`There is no test ${input.testName} in ${file}. Tests: ${paths.map(p => last(p).replace(/^.*#/, '')).join(', ')}`);
+                throw new Error(`There is no test ${input.testName} in ${file}. Tests: ${[...new Set(paths.map(last).flatMap(id => /#([^#(]+)\(/.exec(id)?.[1] ?? []))].join(', ')}`);
             }
             ids = paths.filter(p => matched.some(m => last(p).endsWith(`@${m}`)));
         }
-        return async () => {
-            await vscode.commands.executeCommand('vscode.runTestsById', DEBUG_PROFILE, ...ids.map(p => p.join('\0')));
-            return undefined;
+        const joined = ids.map(p => p.join('\0'));
+        return {
+            start: async () => {
+                await vscode.commands.executeCommand('vscode.runTestsById', DEBUG_PROFILE, ...joined);
+                return undefined;
+            },
+            tests: { file, ids: joined },
         };
     }
 
@@ -267,7 +365,7 @@ async function prepareStart(input: StartInput, stop: AbortSignal): Promise<() =>
             type: 'java',
             request: 'launch',
             name: type.name,
-            mainClass: qualifiedName(type),
+            mainClass: toBinaryName(qualifiedName(type)),
             console: 'internalConsole',
             ...(input.args ? { args: input.args } : {}),
             ...(input.vmArgs ? { vmArgs: input.vmArgs } : {}),
@@ -277,15 +375,35 @@ async function prepareStart(input: StartInput, stop: AbortSignal): Promise<() =>
         const { host, port } = input.attach!;
         configuration = { type: 'java', request: 'attach', name: `Attach to ${host}:${port}`, hostName: host, port };
     }
-    return async () => {
-        const started = await vscode.debug.startDebugging(folder, configuration);
-        return started ? undefined : 'VS Code could not start the program. It may show an error message to the user.';
+    return {
+        start: async () => {
+            const started = await vscode.debug.startDebugging(folder, configuration);
+            return started ? undefined : 'VS Code could not start the program. It may show an error message to the user.';
+        },
     };
 }
 
 async function endSessions(sessions: JavaDebugSession[]): Promise<void> {
-    await Promise.all(sessions.map(s => vscode.debug.stopDebugging(s.vs)));
-    await waitUntil(() => sessions.every(s => s.ended), STOP_TIMEOUT_MS);
+    for (const session of sessions) {
+        void vscode.debug.stopDebugging(session.vs).then(undefined, () => undefined);
+    }
+    // The debugger waits for expressions that are being evaluated, which may never end.
+    const timeout = sessions.some(s => s.hanging) ? 1000 : STOP_TIMEOUT_MS;
+    if (await waitUntil(() => sessions.every(s => s.ended), timeout)) {
+        return;
+    }
+    for (const { processId } of sessions.filter(s => !s.ended)) {
+        if (processId) {
+            try {
+                process.kill(processId, 'SIGKILL');
+            } catch {
+                // It has ended in the meantime.
+            }
+        }
+    }
+    if (!(await waitUntil(() => sessions.every(s => s.ended), STOP_TIMEOUT_MS))) {
+        throw new Error('The session did not end in time. The user can end it in VS Code.');
+    }
 }
 
 async function startDebugging(input: StartInput, signal: AbortSignal): Promise<object> {
@@ -295,21 +413,31 @@ async function startDebugging(input: StartInput, signal: AbortSignal): Promise<o
     if ([input.filePath, input.launchConfig, input.mainClass, input.attach].filter(Boolean).length !== 1) {
         throw new Error('Pass exactly one of filePath, launchConfig, mainClass and attach.');
     }
+    if (!input.mainClass && (input.args || input.vmArgs || input.env)) {
+        throw new Error('args, vmArgs and env can only be used with mainClass.');
+    }
+    if (input.testName && !input.filePath) {
+        throw new Error('testName requires filePath.');
+    }
     if (!input.parallel) {
         const active = activeSessions();
         const users = active.find(s => !s.byAgent);
         if (users) {
             throw new Error(`The user is debugging '${users.vs.name}'. Pass parallel: true to start another session anyway.`);
         }
-        await endSessions(active);
-        await cleanUp();
+        // Otherwise, keep the breakpoints that were set for this session.
+        if (active.length) {
+            await endSessions(active);
+            await cleanUp();
+        }
     }
 
     const deadline = Date.now() + input.timeoutSeconds * 1000;
     const stop = AbortSignal.any([signal, AbortSignal.timeout(input.timeoutSeconds * 1000)]);
     const breakpoints = input.breakpoints.length ? await toBreakpoints(input.breakpoints) : [];
     await prepareJavaServer(input.filePath ? [resolveFilePath(input.filePath)] : []);
-    const start = await prepareStart(input, stop);
+    const exceptions = input.stopOnExceptions && (await resolveExceptions(input.stopOnExceptions));
+    const { start, tests } = await prepareStart(input, stop);
     if (stop.aborted) {
         throw new Error('The time was not enough to build the workspace. Nothing was started; try again with a higher timeoutSeconds.');
     }
@@ -319,18 +447,22 @@ async function startDebugging(input: StartInput, signal: AbortSignal): Promise<o
     try {
         return await startingSessions(async () => {
             // A test without breakpoints is debugged to find out why it fails.
-            const exceptions = input.stopOnExceptions ?? (input.breakpoints.length || input.attach ? [] : input.filePath ? ['*'] : [UNCAUGHT]);
-            await setExceptions(exceptions);
+            const preset = getExceptions();
+            const byDefault = hasAgentBreakpoints() || input.breakpoints.length || input.attach ? [] : input.filePath ? ['*'] : [UNCAUGHT];
+            await setExceptions(exceptions ?? (preset.length ? preset : byDefault));
             addAgentBreakpoints(breakpoints);
 
             let failure: string | undefined;
             let finished = false;
+            let run: DebuggedTests | undefined;
             await allowBuildErrors(async () => {
+                const startedAt = Date.now();
                 const running = start().then(
                     message => (failure = message),
                     err => (failure = err instanceof Error ? err.message : String(err)),
                 );
                 void running.finally(() => (finished = true));
+                run = tests && { ...tests, startedAt, finished: running };
                 // The setting is only needed until the program starts.
                 await waitUntil(() => finished || started().length > 0, deadline - Date.now(), stop);
             });
@@ -348,10 +480,16 @@ async function startDebugging(input: StartInput, signal: AbortSignal): Promise<o
                             : `The program did not start within ${input.timeoutSeconds}s. VS Code may be waiting for the user, or running a task before the start.`),
                 );
             }
-            const state = await report(session, found?.at, input);
-            if (input.endSession) {
+            if (session.ended && (session.startError || failure)) {
+                throw new Error(`The program could not be started: ${session.startError ?? failure}`);
+            }
+            started().forEach(s => (s.tests = run));
+            const errors = filesWithErrors();
+            const state = { ...(await report(session, found?.at, input)), ...(errors.length ? { filesWithCompileErrors: errors.slice(0, 10) } : {}) };
+            if (input.endSession && !session.ended) {
                 await endSessions(started());
-                return { ...state, session: undefined, note: 'The session was ended.' };
+                const what = found ? 'at this stop' : 'because the time was over';
+                return { ...state, session: undefined, note: `The session was ended ${what}, before the ${run ? 'test' : 'program'} had finished.` };
             }
             return state;
         });
@@ -407,8 +545,11 @@ async function resume(session: JavaDebugSession, action: keyof typeof RESUME, th
 }
 
 /** Pauses the thread, or the first one that is executing code of the workspace. */
-async function pause(session: JavaDebugSession, threadId: number | undefined): Promise<void> {
+async function pause(session: JavaDebugSession, threadId: number | undefined): Promise<number> {
     const { threads } = await request<{ threads: Array<{ id: number; name: string }> }>(session, 'threads', {});
+    if (threadId !== undefined && !threads.some(t => t.id === threadId)) {
+        throw new Error(`There is no thread ${threadId}. Threads: ${threads.map(t => `${t.id} ${t.name}`).join('; ')}`);
+    }
     const isMain = (t: { name: string }) => /\bmain\b/.test(t.name);
     const candidates = threadId !== undefined ? [threadId] : [...threads.filter(isMain), ...threads.filter(t => !isMain(t))].slice(0, MAX_PAUSED_THREADS).map(t => t.id);
     for (const id of candidates) {
@@ -418,7 +559,7 @@ async function pause(session: JavaDebugSession, threadId: number | undefined): P
             continue;
         }
         if (threadId !== undefined || (await readStop(session, stop)).own >= 0) {
-            return;
+            return id;
         }
         await request(session, 'continue', { threadId: id });
     }
@@ -431,17 +572,24 @@ async function pause(session: JavaDebugSession, threadId: number | undefined): P
 /** Stops the program again after `change`, which makes the thread leave methods and enter them again. */
 async function reenter(session: JavaDebugSession, stop: Stop, reason: string, change: () => Promise<void>): Promise<void> {
     const before = session.stopCount;
+    const stopped = new Set(session.stops.values());
     await change();
     await waitUntil(() => session.ended || session.stopCount > before, REENTER_TIMEOUT_MS);
-    const current = session.stops.get(stop.threadId);
-    if (current && (current === stop || ['step', 'restartframe'].includes(current.reason))) {
-        current.reason = reason;
+    // Replacing classes does that with all stopped threads.
+    await waitUntil(() => session.ended || session.stops.size >= stopped.size, REENTER_OTHERS_TIMEOUT_MS);
+    for (const current of session.stops.values()) {
+        if (current === stop || (!stopped.has(current) && ['step', 'restartframe'].includes(current.reason))) {
+            current.reason = reason;
+        }
     }
 }
 
 /** Compiles the changed files and replaces the classes in the program. */
 async function applyChanges(session: JavaDebugSession, changedFiles: string[]): Promise<{ replacedClasses: string[]; note?: string }> {
     const files = changedFiles.map(f => vscode.Uri.file(resolveFilePath(f)).fsPath);
+    for (const file of files) {
+        await checkExists(file);
+    }
     await prepareJavaServer([]);
     const note = await updateDiagnostics(files, BUILD_TIMEOUT_MS);
     if (note) {
@@ -449,7 +597,11 @@ async function applyChanges(session: JavaDebugSession, changedFiles: string[]): 
     }
     const broken = filesWithErrors().filter(f => files.includes(f));
     if (broken.length) {
-        throw new Error(`The changes were not applied, because there are compile errors in ${broken.join(', ')}. Use get_java_diagnostics to see them.`);
+        const { diagnostics } = collectJavaDiagnostics(
+            vscode.languages.getDiagnostics().filter(([uri]) => broken.includes(uri.fsPath)),
+            { severity: 'error', maxResults: 10 },
+        );
+        throw new Error(`The changes were not applied, because there are compile errors:\n${diagnostics.map(d => `${d.file}:${d.line}: ${d.message}`).join('\n')}`);
     }
 
     const stop = session.lastStop;
@@ -465,9 +617,13 @@ async function applyChanges(session: JavaDebugSession, changedFiles: string[]): 
     const replacedClasses = [...new Set(session.replacedClasses.splice(0))];
     const problems = [...new Set([...(error ? [error] : []), ...session.replaceProblems.splice(0)])];
     if (problems.length) {
+        session.stops.forEach(s => (s.reason = s.reason === 'changesApplied' ? 'changesRejected' : s.reason));
+        const now = session.lastStop;
+        const at = now && (await readStop(session, now).catch(() => undefined));
         throw new Error(
             `The program still runs the old code, at least in part: ${problems.join(' ')} Only changes inside of method bodies can be applied, not new, removed or changed methods, fields and classes. ` +
-                'Start the program again with start_java_debugging.',
+                'New, removed or reordered lambdas count as methods, and a method such as main can\'t be replaced while it runs, if the program can\'t go back to its start. ' +
+                `${at ? `The program is now stopped in ${locationOf(at)}. ` : ''}Start it again with start_java_debugging to run the new code.`,
         );
     }
     return {
@@ -510,6 +666,7 @@ async function continueDebugging(input: ContinueInput, signal: AbortSignal): Pro
     if (input.action === 'none' && !input.changedFiles?.length) {
         throw new Error("The action 'none' is only useful with changedFiles. Use get_java_debug_state to look at the program.");
     }
+    checkNotHanging(session);
     const applied = input.changedFiles?.length ? await applyChanges(session, input.changedFiles) : {};
     if (input.action === 'none' || input.action === 'restartFrame') {
         if (input.action === 'restartFrame') {
@@ -519,16 +676,23 @@ async function continueDebugging(input: ContinueInput, signal: AbortSignal): Pro
         return { ...(await report(session, stop && (await readStop(session, stop)), { evaluate: input.evaluate, depth: input.depth })), ...applied };
     }
     if (input.action === 'pause') {
-        await pause(session, input.threadId);
-        const found = await waitForStop(only, () => session.ended, deadline - Date.now(), signal);
+        const paused = await pause(session, input.threadId);
+        const found = await waitForStop(only, () => session.ended, deadline - Date.now(), signal, s => s.threadId === paused);
         return { ...(await report(session, found?.at, { evaluate: input.evaluate, depth: input.depth })), ...applied };
     }
-    let { threadId } = selectStop(session, input.threadId);
     if (input.breakpoints.length) {
         const breakpoints = await toBreakpoints(input.breakpoints);
         addAgentBreakpoints(breakpoints);
         await verify(breakpoints, [session]);
     }
+    if (!session.stops.size && input.action === 'continue') {
+        // The program is running already, so just wait for the next stop.
+        const found = await waitForStop(only, () => session.ended, deadline - Date.now(), signal);
+        const state = await report(session, found?.at, { evaluate: input.evaluate, depth: input.depth });
+        await cleanUp();
+        return { ...state, ...applied };
+    }
+    let { threadId } = selectStop(session, input.threadId);
     let target: vscode.Breakpoint | undefined;
     if (input.action === 'runTo') {
         target = await toBreakpoint({ filePath: input.filePath, line: input.line });
@@ -541,12 +705,20 @@ async function continueDebugging(input: ContinueInput, signal: AbortSignal): Pro
         }
     }
     const action = input.action === 'runTo' ? 'continue' : input.action;
-    const trace: Array<{ location: string; reason?: string; evaluated?: Evaluated }> = [];
+    const trace: Array<{ location: string; threadId: number; reason?: string; evaluated?: Evaluated }> = [];
     let at: StoppedAt | undefined;
     try {
         for (let i = 1; i <= input.count; i++) {
-            await resume(session, action, threadId);
-            at = (await waitForStop(only, () => session.ended, deadline - Date.now(), signal))?.at;
+            const requested = threadId;
+            const before = new Set(session.stops.values());
+            const current = session.stops.get(threadId);
+            // A thread that was paused in a library method, for example sleeping, does not finish a step there.
+            const inLibrary = current?.reason === 'pause' && action !== 'continue' && (await readStop(session, current)).own > 0;
+            await resume(session, inLibrary ? 'stepOut' : action, threadId);
+            // Other threads can be stopped too. A step is only finished when its own thread stops. After continuing
+            // a certain thread, those that were stopped before are not news; otherwise, they come one after the other.
+            const accept = (stop: Stop) => (action === 'continue' ? (input.action === 'continue' && input.threadId === undefined) || !before.has(stop) : stop.threadId === requested);
+            at = (await waitForStop(only, () => session.ended, deadline - Date.now(), signal, accept))?.at;
             if (!at) {
                 break;
             }
@@ -555,7 +727,7 @@ async function continueDebugging(input: ContinueInput, signal: AbortSignal): Pro
             const interrupted = action !== 'continue' && at.stop.reason !== 'step';
             if (input.count > 1) {
                 const evaluated = input.evaluate.length ? await evaluateAll(session, input.evaluate, at.frames[Math.max(at.own, 0)]?.id, input.depth) : undefined;
-                trace.push({ location: locationOf(at), ...(at.stop.reason === 'step' ? {} : { reason: at.stop.reason }), ...(evaluated ? { evaluated } : {}) });
+                trace.push({ location: locationOf(at), threadId, ...(at.stop.reason === 'step' ? {} : { reason: at.stop.reason }), ...(await describeException(session, at.stop)), ...(evaluated ? { evaluated } : {}) });
             }
             if (interrupted) {
                 break;
@@ -569,7 +741,9 @@ async function continueDebugging(input: ContinueInput, signal: AbortSignal): Pro
     // The expressions of the last stop are in the trace already.
     const state = await report(session, at, { evaluate: trace.length && at ? [] : input.evaluate, depth: input.depth });
     await cleanUp();
-    return { ...state, ...applied, ...(trace.length ? { trace } : {}) };
+    const blocked = !at && !session.ended && session.stops.size && action !== 'continue';
+    const note = blocked ? { note: `The thread ${threadId} has not finished the step. It may wait for one of the stopped threads.` } : {};
+    return { ...state, ...applied, ...note, ...(trace.length ? { trace } : {}) };
 }
 
 /** Waits until the debugger has processed the breakpoints. */
@@ -585,6 +759,7 @@ interface SetBreakpointsInput {
 
 async function setBreakpoints(input: SetBreakpointsInput): Promise<object> {
     const own = () => vscode.debug.breakpoints.filter(b => isAgentBreakpoint(b));
+    const exceptions = await resolveExceptions(input.stopOnExceptions ?? []);
     const added = input.add.length ? await toBreakpoints(input.add) : [];
     if (input.removeAll) {
         removeAgentBreakpoints(own());
@@ -606,7 +781,7 @@ async function setBreakpoints(input: SetBreakpointsInput): Promise<object> {
     }
     addAgentBreakpoints(added);
     if (input.stopOnExceptions) {
-        await setExceptions(input.stopOnExceptions);
+        await setExceptions(exceptions);
     }
     const sessions = activeSessions();
     if (added.length && sessions.length) {
@@ -632,6 +807,7 @@ async function getState(input: { session?: string; threadId?: number; frame?: nu
         return { status: 'noSession', launchConfigurations: listLaunchConfigurations(), ...listBreakpoints() };
     }
     const session = selectSession(input.session);
+    checkNotHanging(session);
     const stop = input.threadId === undefined && !session.stops.size ? undefined : selectStop(session, input.threadId);
     const state = await report(session, stop && (await readStop(session, stop)), input);
     const others = activeSessions().filter(s => s !== session);
@@ -668,8 +844,8 @@ export function registerDebuggerTools(server: McpServer): void {
                     .describe('Attach to a JVM that was started with -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=<port>.'),
                 breakpoints: z.array(breakpointInput).max(50).default([]),
                 stopOnExceptions: exceptionsInput.optional().describe(
-                    "Qualified class names of exceptions to stop at when they are thrown, including subclasses; '*' for all RuntimeExceptions and AssertionErrors; or 'uncaught'. " +
-                        "Exceptions without any code of the workspace on the stack are skipped. Without breakpoints, the default is '*' for tests and 'uncaught' for programs.",
+                    "Qualified class names of exceptions to stop at when they are thrown, including subclasses; '*' for all RuntimeExceptions and Errors, including failed assertions; or 'uncaught'. " +
+                        "Exceptions without any code of the workspace on the stack are skipped. Without breakpoints, the default is '*' for tests and 'uncaught' for programs. Thread pools catch exceptions of their tasks, so pass '*' to find those.",
                 ),
                 evaluate: evaluateInput,
                 depth: depthInput,
@@ -688,12 +864,13 @@ export function registerDebuggerTools(server: McpServer): void {
             title: 'Step or continue a Java program',
             description:
                 'Continues or steps a stopped Java program, waits for the next stop and returns the new state like start_java_debugging. ' +
+                'Only the threads that have reached a breakpoint are stopped, the others keep running. Without threadId, the tool works with the thread it has shown last; if others are stopped too, continuing shows them one after the other. ' +
                 "Use count to do it several times in one call: 'trace' then has the location and the values of your expressions for each stop, for example for each iteration of a loop. " +
                 'With changedFiles, your edits are applied to the running program first, without starting it again.',
             inputSchema: z.object({
                 action: z
                     .enum(['continue', 'stepOver', 'stepInto', 'stepOut', 'runTo', 'pause', 'restartFrame', 'none'])
-                    .describe("'runTo' continues to filePath and line. 'pause' stops a running program, by default in a thread that is executing code of the workspace. " +
+                    .describe("'runTo' continues to filePath and line. 'continue' on a running program waits for the next stop. 'pause' stops a running program, by default in a thread that is executing code of the workspace. " +
                             "'restartFrame' goes back to the start of the current method, or that of frame, to run it again; changes to fields and other side effects stay. 'none' only applies changedFiles."),
                 count: z.number().int().min(1).max(100).default(1).describe('Repeat the action. Ends early if a step is interrupted by a breakpoint or exception.'),
                 filePath: z.string().optional().describe("For 'runTo'."),
@@ -704,7 +881,7 @@ export function registerDebuggerTools(server: McpServer): void {
                     .optional()
                     .describe(
                         'All .java files you have edited since the start: they are compiled and replaced in the program before the action. ' +
-                            'Only changes inside of method bodies are possible. If a changed method is being executed, the program goes back to its start.',
+                            'Only changes inside of method bodies are possible, and no new or removed lambdas. If a changed method is being executed, the program goes back to its start.',
                     ),
                 frame: z.number().int().min(0).optional().describe("Number of the frame in the stack, for 'restartFrame'. Default is the topmost one with code of the workspace."),
                 breakpoints: z.array(breakpointInput).max(50).default([]).describe('Breakpoints to add before continuing.'),

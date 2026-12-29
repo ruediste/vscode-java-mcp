@@ -29,6 +29,7 @@ npm run compile
 | `src/tools/navigation.ts` | `find_java_references`, `search_java_types`, `get_java_source` |
 | `src/tools/debugger.ts` | The debugging tools |
 | `src/tools/debugSessions.ts`, `debugState.ts` | Following debug sessions through the debug adapter protocol, reading the stack and variables |
+| `src/tools/debugTestResult.ts` | Finding out how a debugged test has ended |
 | `src/tools/buildErrors.ts` | Starting tests and programs in spite of compile errors, without a dialog |
 | `src/tools/documents.ts` | Opening documents for the language server without leaving them open |
 | `src/tools/refactoring.ts`, `textEdits.ts` | Writing changes to disk and finding new compile errors |

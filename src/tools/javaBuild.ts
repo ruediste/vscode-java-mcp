@@ -18,6 +18,13 @@ const changes = new Map<string, { time: number; deleted: boolean }>();
 const created = new Set<string>();
 /** Processing of changes in folders that VS Code doesn't watch. */
 let newFolderChanges: Promise<void> = Promise.resolve();
+/** Changes that the language server may have missed, because it was still starting. */
+const uncertain = new Set<string>();
+/** Notes on files whose changes VS Code did not report. */
+let unnoticed: string[] = [];
+const activatedAt = Date.now();
+/** When the language server was ready. */
+let readyAt: number | undefined;
 /** Whether there may be changes that are not built yet. */
 let dirty = true;
 
@@ -35,6 +42,11 @@ const PUBLISH_TIMEOUT_MS = 3000;
 const SERVER_KNOWS_TIMEOUT_MS = 3000;
 const SERVER_READY_TIMEOUT_MS = 10 * 60_000;
 const MAX_CHECKED_FILES = 50;
+/** The language server reports that it is ready before it listens to changes of files. */
+const STARTUP_MS = 30_000;
+/** If the last change was so shortly before a build, the server may not have known it. The next call builds again. */
+const RECENT_CHANGE_MS = 5000;
+const REDELIVER_DELAY_MS = 700;
 
 /** Result of java.workspace.compile. */
 const enum BuildStatus {
@@ -47,9 +59,13 @@ const enum BuildStatus {
 const BUILD_FILES = /(?:\.java|\/pom\.xml|\.gradle|\.gradle\.kts)$/;
 
 export function initJavaBuild(): vscode.Disposable {
+    void javaServerReady(SERVER_READY_TIMEOUT_MS).then(() => (readyAt = Date.now()));
     const onChange = (file: string, deleted: boolean, delay = 0) => {
         changes.set(file, { time: Date.now() + delay, deleted });
         dirty = true;
+        if (!deleted && isStarting()) {
+            uncertain.add(file);
+        }
         if (file.endsWith('.java')) {
             rememberChange(file, deleted);
         }
@@ -93,6 +109,40 @@ export function initJavaBuild(): vscode.Disposable {
         });
     });
     return vscode.Disposable.from(watcher, deletions, newFolders);
+}
+
+const isStarting = () => readyAt === undefined || Date.now() - readyAt < STARTUP_MS;
+
+/** Makes VS Code report the file as changed, to all extensions and the language server. The timestamps stay the same. */
+async function touch(file: string): Promise<void> {
+    const { atimeMs, mtimeMs } = await fs.stat(file);
+    await fs.utimes(file, atimeMs / 1000, mtimeMs / 1000);
+}
+
+/** Reports the files as changed again that VS Code or the language server may have missed. */
+async function redeliver(files: string[]): Promise<void> {
+    const missed: string[] = [];
+    for (const file of files) {
+        const modified = await fs.stat(file).then(
+            s => s.mtimeMs,
+            () => undefined,
+        );
+        const seen = changes.get(file);
+        if (modified !== undefined && modified > activatedAt && (!seen || seen.deleted || seen.time < Math.floor(modified))) {
+            missed.push(file);
+        }
+    }
+    const again = [...new Set([...missed, ...uncertain])];
+    if (!isStarting()) {
+        uncertain.clear();
+    }
+    if (!again.length) {
+        return;
+    }
+    dirty = true;
+    await Promise.all(again.map(f => touch(f).catch(() => undefined)));
+    await sleep(REDELIVER_DELAY_MS);
+    unnoticed = missed.filter(f => !changes.has(f));
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -192,10 +242,13 @@ async function build(files: string[], stop: AbortSignal, others?: boolean): Prom
         return stop.aborted ? BuildStatus.Cancelled : undefined;
     }
     await waitForChanges(files, others);
+    unnoticed = [];
+    await redeliver(files);
     if (!dirty || stop.aborted) {
         return stop.aborted ? BuildStatus.Cancelled : undefined;
     }
-    dirty = false;
+    await waitForChanges([], false);
+    dirty = Math.max(0, ...[...changes.values()].map(c => c.time)) > Date.now() - RECENT_CHANGE_MS;
     await waitForCreatedFiles();
     const cancellation = new vscode.CancellationTokenSource();
     const cancel = () => cancellation.cancel();
@@ -227,6 +280,25 @@ export function buildChanges(files: string[], stop: AbortSignal, others?: boolea
     return result;
 }
 
+const isInWorkspace = (file: string) => !!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
+
+/** Reasons why the diagnostics may be wrong although the build has succeeded. Call it after `updateDiagnostics`. */
+export function describeProblems(files: string[]): string | undefined {
+    const notes: string[] = [];
+    const outside = files.filter(f => !isInWorkspace(f));
+    if (outside.length) {
+        const folders = (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath).join(', ');
+        notes.push(`These files are not part of the workspace in VS Code (${folders}), so they are NOT checked: ${outside.join(', ')}.`);
+    }
+    if (unnoticed.length) {
+        notes.push(`VS Code does not report changes of these files, so their diagnostics may be outdated: ${unnoticed.join(', ')}. The setting files.watcherExclude may exclude them.`);
+    }
+    if (isStarting()) {
+        notes.push('The Java language server has started a moment ago, so the diagnostics may still be incomplete. Ask again in half a minute to be sure.');
+    }
+    return notes.join(' ') || undefined;
+}
+
 /**
  * Builds the workspace if anything has changed, and waits for the diagnostics. Returns a note if the diagnostics
  * may be incomplete or outdated.
@@ -240,7 +312,7 @@ export async function updateDiagnostics(files: string[], timeoutMs: number): Pro
     if (!(await javaServerReady(timeoutMs))) {
         return 'The Java language server is still starting. The diagnostics may be incomplete; try again later.';
     }
-    const status = await buildChanges(files, stop);
+    const status = await buildChanges(files.filter(isInWorkspace), stop);
     if (status === undefined) {
         return undefined;
     }
