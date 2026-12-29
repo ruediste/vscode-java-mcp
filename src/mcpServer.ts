@@ -4,7 +4,8 @@ import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { isAllowedHost, isAllowedOrigin, verifyBearer } from './auth';
 import { registerDiagnosticsTool } from './tools/diagnostics';
-import { registerTestRunnerTool } from './tools/testRunner';
+import { registerFormatTool } from './tools/format';
+import { cancelTestCall, registerTestRunnerTool } from './tools/testRunner';
 
 export const SERVER_VERSION = '0.1.0';
 
@@ -24,11 +25,18 @@ export function createJavaMcpServer(): McpServer {
             instructions:
                 'Live Java tooling from the VS Code instance that has this workspace open. ' +
                 'Use get_java_diagnostics to check for compile errors after editing Java files (faster than a CLI build), ' +
-                'and run_java_tests to run JUnit tests through VS Code.',
+                'run_java_tests to run JUnit tests through VS Code, ' +
+                "and format_java_files to format the Java files you edited with the user's formatter settings.",
         },
     );
     registerDiagnosticsTool(server);
+    registerFormatTool(server);
     registerTestRunnerTool(server);
+    server.server.setNotificationHandler('notifications/cancelled', ({ params }) => {
+        if (params.requestId !== undefined) {
+            cancelTestCall(params.requestId);
+        }
+    });
     return server;
 }
 

@@ -4,7 +4,7 @@
  *   npm run e2e -- <java-project-dir> <extensions-dir>
  *
  * <java-project-dir>: a Maven/Gradle project with exactly one passing and one failing
- * JUnit test (see README). <extensions-dir>: a folder containing redhat.java,
+ * JUnit 5+ test, tagged 'fast' and 'slow' respectively (see CONTRIBUTING). <extensions-dir>: a folder containing redhat.java,
  * vscjava.vscode-java-test and vscjava.vscode-java-debug (e.g. copied from ~/.vscode/extensions).
  */
 import * as path from 'node:path';

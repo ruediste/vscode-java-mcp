@@ -21,6 +21,7 @@ export async function mcpRequest(
     token: string | undefined,
     method: string,
     params: Record<string, unknown> = {},
+    options: { id?: number; notification?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ status: number; body: any }> {
     const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -33,7 +34,8 @@ export async function mcpRequest(
     const res = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
+        body: JSON.stringify({ jsonrpc: '2.0', ...(options.notification ? {} : { id: options.id ?? nextId++ }), method, params }),
+        signal: options.signal,
     });
     const text = await res.text();
     let body: any = undefined;

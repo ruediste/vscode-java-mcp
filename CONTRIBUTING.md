@@ -20,7 +20,8 @@ npm run compile
 | `src/auth.ts` | Token generation and constant-time verification |
 | `src/claudeConfig.ts` | Finding the `claude` CLI and running `claude mcp add` |
 | `src/tools/diagnostics.ts` | `get_java_diagnostics` |
-| `src/tools/testRunner.ts`, `testResults.ts`, `junitXml.ts` | `run_java_tests` and result parsing |
+| `src/tools/format.ts` | `format_java_files` |
+| `src/tools/testRunner.ts`, `testDiscovery.ts`, `singleTests.ts`, `tagFilter.ts`, `testResults.ts`, `junitXml.ts` | `run_java_tests`, finding new tests, single tests, tag filter and result parsing |
 | `test/suite/` | Integration tests (Mocha, run inside VS Code) |
 | `test/e2e/` | Manual end-to-end check against the real Java extensions |
 
@@ -74,10 +75,10 @@ The integration tests run without the Java extensions. To check the whole chain 
 npm run e2e -- <java-project> <extensions-dir>
 ```
 
-- `<java-project>`: a Maven or Gradle project with exactly one passing and one failing JUnit test.
+- `<java-project>`: a Maven or Gradle project with exactly two JUnit 5+ tests: a passing one tagged `@Tag("fast")` and a failing one tagged `@Tag("slow")`.
 - `<extensions-dir>`: a folder with **copies** of `redhat.java`, `vscjava.vscode-java-test` and `vscjava.vscode-java-debug`, for example copied from `~/.vscode/extensions`.
 
-It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, and an injected compile error at line 4 from `get_java_diagnostics`. It doesn't run in CI.
+It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, only the passing test when filtering by tag, newly created test classes to be found, a temporary file to be formatted, a temporary hanging test (`HangTest.java`) to be stopped on timeout and on cancellation, and an injected compile error at line 4 from `get_java_diagnostics`. It doesn't run in CI.
 
 Unless the project's `.vscode/settings.json` sets `"vscodeJavaMcp.autoRegisterClaude": false`, this check also registers the project with your real Claude Code configuration.
 

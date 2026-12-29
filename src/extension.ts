@@ -3,6 +3,8 @@ import { generateToken } from './auth';
 import { buildClaudeAddCommand, findClaude, registerWithClaude, ServerEndpoint } from './claudeConfig';
 import { CONFIG_SECTION, readConfig } from './config';
 import { JavaMcpHttpServer } from './mcpServer';
+import { initTagFilter } from './tools/tagFilter';
+import { initTestDiscovery } from './tools/testDiscovery';
 
 const LAST_PORT_KEY = 'vscodeJavaMcp.lastPort';
 
@@ -221,7 +223,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
     const output = vscode.window.createOutputChannel('Java MCP', { log: true });
     const ctl = new ServerController(context, output);
     controller = ctl;
-    context.subscriptions.push(output, ctl);
+    context.subscriptions.push(output, ctl, initTestDiscovery());
 
     const register = (id: string, fn: () => Promise<void>, what: string) =>
         context.subscriptions.push(
@@ -248,6 +250,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
             }
         }),
     );
+
+    try {
+        await initTagFilter(context.workspaceState);
+    } catch (err) {
+        ctl.reportError('restore the java.test settings after an interrupted test run', err);
+    }
 
     if (readConfig().autoStart) {
         try {

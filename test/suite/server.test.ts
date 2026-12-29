@@ -39,12 +39,21 @@ suite('MCP HTTP server', () => {
         assert.strictEqual(await rawRequest(info.port!, '/health', { Origin: 'https://evil.example' }), 403);
     });
 
-    test('lists both tools for an authenticated client', async () => {
+    test('lists the tools for an authenticated client', async () => {
         const info = (await getApi()).getServerInfo();
         const { status, body } = await mcpRequest(info.url!, info.token, 'tools/list');
         assert.strictEqual(status, 200, JSON.stringify(body));
         const names = (body.result.tools as Array<{ name: string }>).map(t => t.name).sort();
-        assert.deepStrictEqual(names, ['get_java_diagnostics', 'run_java_tests']);
+        assert.deepStrictEqual(names, ['format_java_files', 'get_java_diagnostics', 'run_java_tests']);
+    });
+
+    test('refuses a tag filter when Test Runner for Java is missing', async () => {
+        const info = (await getApi()).getServerInfo();
+        const { body } = await mcpRequest(info.url!, info.token, 'tools/call', { name: 'run_java_tests', arguments: { tags: ['fast'] } });
+        const summary = JSON.parse(body.result.content[0].text);
+        assert.strictEqual(summary.status, 'noTests');
+        assert.deepStrictEqual(summary.tags, ['fast']);
+        assert.match(summary.note, /requires the Test Runner for Java/);
     });
 
     test('stops and frees the port', async () => {
