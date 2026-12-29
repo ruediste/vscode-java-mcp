@@ -91,6 +91,39 @@ async function javaServerReady(): Promise<void> {
     }
 }
 
+/** Whether VS Code formats the whole document when it is saved. */
+function formatsOnSave(doc: vscode.TextDocument): boolean {
+    const editor = vscode.workspace.getConfiguration('editor', doc);
+    return editor.get<boolean>('formatOnSave', false) && editor.get<string>('formatOnSaveMode', 'file') === 'file';
+}
+
+/**
+ * The edits making VS Code format the document, when they are applied and the document is saved.
+ *
+ * With several formatters for Java, vscode.executeFormatDocumentProvider uses any of them and ignores
+ * editor.defaultFormatter. Formatting on save respects it. Therefore, if it is enabled, the document only gets
+ * modified without changing its content, as VS Code does not save it otherwise.
+ */
+async function formattingEdits(doc: vscode.TextDocument): Promise<vscode.TextEdit[]> {
+    if (formatsOnSave(doc)) {
+        const first = new vscode.Range(doc.positionAt(0), doc.positionAt(1));
+        return first.isEmpty ? [] : [vscode.TextEdit.replace(first, doc.getText(first))];
+    }
+    const edits = await vscode.commands.executeCommand<vscode.TextEdit[] | undefined>(
+        'vscode.executeFormatDocumentProvider',
+        doc.uri,
+        formattingOptions(doc),
+    );
+    return edits ?? [];
+}
+
+/** VS Code does not tell "nothing to do" from "no formatter". */
+function checkFormatterAvailable(uri: vscode.Uri): void {
+    if (!vscode.extensions.getExtension(JAVA_EXTENSION) || !vscode.workspace.getConfiguration('java.format', uri).get('enabled', true)) {
+        throw new Error(`No Java formatter is available. It requires the ${JAVA_EXTENSION} extension with java.format.enabled.`);
+    }
+}
+
 async function formatFile(filePath: string): Promise<FormatResult> {
     const file = resolveFilePath(filePath);
     try {
@@ -102,15 +135,12 @@ async function formatFile(filePath: string): Promise<FormatResult> {
         const doc = await openCurrent(uri);
         const before = doc.getText();
         const version = doc.version;
-        const edits = await vscode.commands.executeCommand<vscode.TextEdit[] | undefined>('vscode.executeFormatDocumentProvider', uri, formattingOptions(doc));
+        const edits = await formattingEdits(doc);
         if (doc.version !== version) {
             throw new Error('The file changed while it was being formatted. Try again.');
         }
-        if (!edits?.length) {
-            // VS Code does not tell "nothing to do" from "no formatter".
-            if (!vscode.extensions.getExtension(JAVA_EXTENSION) || !vscode.workspace.getConfiguration('java.format', uri).get('enabled', true)) {
-                throw new Error(`No Java formatter is available. It requires the ${JAVA_EXTENSION} extension with java.format.enabled.`);
-            }
+        if (!edits.length) {
+            checkFormatterAvailable(uri);
             return { file, status: 'unchanged' };
         }
         const edit = new vscode.WorkspaceEdit();
@@ -122,7 +152,11 @@ async function formatFile(filePath: string): Promise<FormatResult> {
         if (!(await doc.save())) {
             throw new Error('VS Code could not save the formatted file.');
         }
-        return { file, status: doc.getText() === before ? 'unchanged' : 'formatted' };
+        if (doc.getText() !== before) {
+            return { file, status: 'formatted' };
+        }
+        checkFormatterAvailable(uri);
+        return { file, status: 'unchanged' };
     } catch (err) {
         return { file, status: 'error', message: err instanceof Error ? err.message : String(err) };
     }

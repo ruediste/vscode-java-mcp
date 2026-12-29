@@ -80,6 +80,8 @@ Unlike other runs, the result includes the failure messages and stack traces. Th
 
 Changes that an agent writes to disk bypass VS Code's format on save. `format_java_files` formats the given files with the Java extension and saves them, so your save actions (such as organizing imports) run as well. Files are left alone if they have unsaved changes in VS Code.
 
+If other extensions can format Java files as well, such as clang-format, set `editor.defaultFormatter` to `redhat.java` for Java and enable `editor.formatOnSave`. VS Code does not let extensions choose the formatter, so without format on save, any of them could be used.
+
 Claude Code is told about the tool and decides when to call it. To have files formatted every time, add an instruction to your project's `CLAUDE.md`, for example: "After editing Java files, run `format_java_files` on them."
 
 ## Cancelling a test run

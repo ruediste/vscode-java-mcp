@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { detectIndentation } from '../../src/tools/format';
-import { getApi, mcpRequest } from './helpers';
+import { EXTENSION_ID, getApi, mcpRequest } from './helpers';
 
 suite('format_java_files', () => {
     const file = () => path.join(vscode.workspace.workspaceFolders![0].uri.fsPath, 'FormatMe.java');
@@ -39,6 +39,31 @@ suite('format_java_files', () => {
             await fs.writeFile(file(), `class   ${name} {}\n`);
             assert.strictEqual((await format('FormatMe.java')).status, 'formatted');
             assert.strictEqual(await fs.readFile(file(), 'utf8'), `class ${name} {}\n`);
+        }
+    });
+
+    /**
+     * Registers a second formatter, which VS Code prefers as it was registered later. Verifies that the
+     * default formatter of the user is used nevertheless if files are formatted on save.
+     */
+    test('uses the default formatter when formatting on save', async () => {
+        const config = () => vscode.workspace.getConfiguration('editor', { languageId: 'java' });
+        const set = async (key: string, value: unknown) => config().update(key, value, vscode.ConfigurationTarget.Global, true);
+        const other = await vscode.extensions.getExtension<{ register(): vscode.Disposable }>('test.other-formatter')!.activate();
+        const registration = other.register();
+        try {
+            await set('defaultFormatter', EXTENSION_ID);
+            await set('formatOnSave', true);
+            await fs.writeFile(file(), 'class   A {}\n');
+            assert.strictEqual((await format('FormatMe.java')).status, 'formatted');
+            assert.strictEqual(await fs.readFile(file(), 'utf8'), 'class A {}\n');
+            // without the Java extension, a file which is formatted already is reported as an error
+            assert.match((await format('FormatMe.java')).message, /No Java formatter/);
+            assert.strictEqual(await fs.readFile(file(), 'utf8'), 'class A {}\n');
+        } finally {
+            registration.dispose();
+            await set('formatOnSave', undefined);
+            await set('defaultFormatter', undefined);
         }
     });
 
