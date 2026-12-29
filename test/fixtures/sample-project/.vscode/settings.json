@@ -1,0 +1,4 @@
+{
+    // Never touch the developer's real Claude Code configuration from the tests.
+    "vscodeJavaMcp.autoRegisterClaude": false
+}

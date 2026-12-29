@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { isAllowedHost, isAllowedOrigin, verifyBearer } from '../../src/auth';
-import { buildClaudeAddCommand, mcpJsonNeedsGitignore, upsertMcpJson } from '../../src/claudeConfig';
+import { buildClaudeAddArgs, buildClaudeAddCommand, findClaude, registerWithClaude } from '../../src/claudeConfig';
 import { parseJUnitXml, truncateStackTrace } from '../../src/tools/junitXml';
 import { extractOutcomes } from '../../src/tools/testResults';
 import { summarizeVsCodeOutcomes, TestRunSummary } from '../../src/tools/testRunner';
@@ -102,31 +102,28 @@ suite('VS Code test results', () => {
 });
 
 suite('Claude config', () => {
-    test('upserts .mcp.json and keeps other servers', async () => {
+    test('registers via claude mcp remove + add in the project folder', async function () {
+        if (process.platform === 'win32') {
+            this.skip(); // the fake CLI is a shell script
+        }
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'java-mcp-'));
         try {
-            const file = path.join(dir, '.mcp.json');
-            await fs.writeFile(file, JSON.stringify({ mcpServers: { other: { type: 'stdio', command: 'x' } } }));
-            assert.strictEqual(await upsertMcpJson(dir, { url: 'http://127.0.0.1:1/mcp' }, true), undefined);
+            const log = path.join(dir, 'calls.log');
+            const fake = path.join(dir, 'claude');
+            await fs.writeFile(fake, `#!/bin/sh\necho "$(pwd)|$*" >> '${log}'\n[ "$2" = remove ] && exit 1\nexit 0\n`, { mode: 0o755 });
+            assert.strictEqual(await findClaude(fake), fake);
+            assert.strictEqual(await findClaude(path.join(dir, 'missing')), undefined);
 
-            const r = await upsertMcpJson(dir, { url: 'http://127.0.0.1:1234/mcp', token: 'tok' });
-            assert.deepStrictEqual(r, { file, created: false, changed: true });
-            const doc = JSON.parse(await fs.readFile(file, 'utf8'));
-            assert.deepStrictEqual(doc.mcpServers.other, { type: 'stdio', command: 'x' });
-            assert.deepStrictEqual(doc.mcpServers['vscode-java'], {
-                type: 'http',
-                url: 'http://127.0.0.1:1234/mcp',
-                headers: { Authorization: 'Bearer tok' },
-            });
+            const project = await fs.realpath(dir);
+            await registerWithClaude(fake, project, { url: 'http://127.0.0.1:1234/mcp', token: 'tok' });
+            const calls = (await fs.readFile(log, 'utf8')).trim().split('\n');
+            assert.deepStrictEqual(calls, [
+                `${project}|mcp remove --scope local vscode-java`,
+                `${project}|mcp add --scope local --transport http vscode-java http://127.0.0.1:1234/mcp --header Authorization: Bearer tok`,
+            ]);
 
-            const again = await upsertMcpJson(dir, { url: 'http://127.0.0.1:1234/mcp', token: 'tok' }, true);
-            assert.strictEqual(again?.changed, false);
-
-            assert.strictEqual(await mcpJsonNeedsGitignore(dir), false); // not a git repo
-            await fs.mkdir(path.join(dir, '.git'));
-            assert.strictEqual(await mcpJsonNeedsGitignore(dir), true);
-            await fs.writeFile(path.join(dir, '.gitignore'), 'node_modules\n.mcp.json\n');
-            assert.strictEqual(await mcpJsonNeedsGitignore(dir), false);
+            await fs.writeFile(fake, '#!/bin/sh\necho boom >&2\nexit 3\n', { mode: 0o755 });
+            await assert.rejects(registerWithClaude(fake, project, { url: 'http://x/mcp' }), /exit 3.*boom/);
         } finally {
             await fs.rm(dir, { recursive: true, force: true });
         }
@@ -135,7 +132,8 @@ suite('Claude config', () => {
     test('builds the claude mcp add command', () => {
         assert.strictEqual(
             buildClaudeAddCommand({ url: 'http://127.0.0.1:5/mcp', token: 't' }),
-            'claude mcp add --transport http vscode-java http://127.0.0.1:5/mcp --header "Authorization: Bearer t"',
+            'claude mcp add --scope local --transport http vscode-java http://127.0.0.1:5/mcp --header "Authorization: Bearer t"',
         );
+        assert.deepStrictEqual(buildClaudeAddArgs({ url: 'http://127.0.0.1:5/mcp' }).slice(-2), ['vscode-java', 'http://127.0.0.1:5/mcp']);
     });
 });

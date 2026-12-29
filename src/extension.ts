@@ -1,12 +1,6 @@
 import * as vscode from 'vscode';
 import { generateToken } from './auth';
-import {
-    addMcpJsonToGitignore,
-    buildClaudeAddCommand,
-    mcpJsonNeedsGitignore,
-    ServerEndpoint,
-    upsertMcpJson,
-} from './claudeConfig';
+import { buildClaudeAddCommand, findClaude, registerWithClaude, ServerEndpoint } from './claudeConfig';
 import { CONFIG_SECTION, readConfig } from './config';
 import { JavaMcpHttpServer } from './mcpServer';
 
@@ -25,6 +19,8 @@ export interface JavaMcpApi {
     getServerInfo(): ServerInfo;
     start(): Promise<void>;
     stop(): Promise<void>;
+    /** Runs `claude mcp add` for every workspace folder. Resolves to false if the CLI was not found. */
+    registerWithClaude(): Promise<boolean>;
 }
 
 class ServerController implements vscode.Disposable {
@@ -62,7 +58,7 @@ class ServerController implements vscode.Disposable {
         return `token:${ws?.toString() ?? 'no-workspace'}`;
     }
 
-    /** The token is kept per workspace in SecretStorage, so .mcp.json stays valid across restarts. */
+    /** The token is kept per workspace in SecretStorage, so the Claude Code registration stays valid across restarts. */
     private async getToken(): Promise<string> {
         const key = this.workspaceKey();
         let token = await this.context.secrets.get(key);
@@ -108,8 +104,9 @@ class ServerController implements vscode.Disposable {
         await this.context.workspaceState.update(LAST_PORT_KEY, server.port);
         this.updateStatusBar();
 
-        if (config.autoUpdateMcpJson) {
-            await this.autoUpdateMcpJson();
+        if (config.autoRegisterClaude) {
+            // In the background: the CLI takes a moment and must not delay activation.
+            this.registerWithClaude(false).catch(err => this.output.warn(`Claude Code registration failed: ${err instanceof Error ? err.message : String(err)}`));
         }
     }
 
@@ -125,46 +122,34 @@ class ServerController implements vscode.Disposable {
         await this.start();
     }
 
-    private async autoUpdateMcpJson(): Promise<void> {
-        const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        const endpoint = this.endpoint;
-        if (!root || !endpoint) {
-            return;
+    /**
+     * Registers the server with Claude Code (`claude mcp add`, local scope) for each workspace folder.
+     * With `interactive`, reports the outcome in notifications; otherwise only logs.
+     */
+    async registerWithClaude(interactive: boolean): Promise<boolean> {
+        const endpoint = interactive ? await this.ensureRunning() : this.endpoint;
+        const folders = vscode.workspace.workspaceFolders ?? [];
+        if (!endpoint || !folders.length) {
+            return false;
         }
-        try {
-            const result = await upsertMcpJson(root, endpoint, true);
-            if (result?.changed) {
-                this.output.info(`Updated ${result.file}`);
+        const claude = await findClaude(readConfig().claudePath || undefined);
+        if (!claude) {
+            this.output.info("Claude Code CLI ('claude') not found; skipping registration.");
+            if (interactive) {
+                void vscode.window.showWarningMessage(
+                    "Java MCP: the Claude Code CLI ('claude') was not found. Install Claude Code, or set vscodeJavaMcp.claudePath.",
+                );
             }
-        } catch (err) {
-            this.output.warn(`Could not update .mcp.json: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
         }
-    }
-
-    async writeMcpJson(): Promise<void> {
-        const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-        if (!root) {
-            void vscode.window.showErrorMessage('Java MCP: open a workspace folder first.');
-            return;
+        for (const folder of folders) {
+            await registerWithClaude(claude, folder.uri.fsPath, endpoint);
+            this.output.info(`Registered ${endpoint.url} with Claude Code for ${folder.uri.fsPath}`);
         }
-        const endpoint = await this.ensureRunning();
-        if (!endpoint) {
-            return;
+        if (interactive) {
+            void vscode.window.showInformationMessage("Java MCP: registered with Claude Code as 'vscode-java'.");
         }
-        const result = await upsertMcpJson(root, endpoint);
-        const action = result?.created ? 'Created' : 'Updated';
-        if (endpoint.token && (await mcpJsonNeedsGitignore(root))) {
-            const choice = await vscode.window.showWarningMessage(
-                `${action} .mcp.json. It contains a local bearer token and should not be committed.`,
-                'Add to .gitignore',
-                'Ignore',
-            );
-            if (choice === 'Add to .gitignore') {
-                await addMcpJsonToGitignore(root);
-            }
-        } else {
-            void vscode.window.showInformationMessage(`Java MCP: ${action} .mcp.json. Claude Code started in this folder will connect to 'vscode-java'.`);
-        }
+        return true;
     }
 
     async copyClaudeCommand(): Promise<void> {
@@ -193,7 +178,7 @@ class ServerController implements vscode.Disposable {
         const items: Item[] = this.server
             ? [
                   { label: '$(copy) Copy claude mcp add command', run: () => this.copyClaudeCommand() },
-                  { label: '$(json) Write .mcp.json', run: () => this.writeMcpJson() },
+                  { label: '$(sparkle) Register with Claude Code', run: async () => void (await this.registerWithClaude(true)) },
                   { label: '$(debug-restart) Restart server', run: () => this.restart() },
                   { label: '$(debug-stop) Stop server', run: () => this.stop() },
               ]
@@ -252,7 +237,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
     register('vscodeJavaMcp.stopServer', () => ctl.stop(), 'stop the server');
     register('vscodeJavaMcp.restartServer', () => ctl.restart(), 'restart the server');
     register('vscodeJavaMcp.copyClaudeCommand', () => ctl.copyClaudeCommand(), 'copy the command');
-    register('vscodeJavaMcp.writeMcpJson', () => ctl.writeMcpJson(), 'write .mcp.json');
+    register('vscodeJavaMcp.registerWithClaude', async () => void (await ctl.registerWithClaude(true)), 'register with Claude Code');
     register('vscodeJavaMcp.showActions', () => ctl.showActions(), 'show actions');
 
     context.subscriptions.push(
@@ -276,6 +261,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
         getServerInfo: () => ctl.info,
         start: () => ctl.start(),
         stop: () => ctl.stop(),
+        registerWithClaude: () => ctl.registerWithClaude(false),
     };
 }
 

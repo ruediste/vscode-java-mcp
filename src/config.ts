@@ -7,7 +7,8 @@ export interface JavaMcpConfig {
     port: number;
     autoStart: boolean;
     requireAuth: boolean;
-    autoUpdateMcpJson: boolean;
+    autoRegisterClaude: boolean;
+    claudePath: string;
 }
 
 export function readConfig(): JavaMcpConfig {
@@ -16,6 +17,7 @@ export function readConfig(): JavaMcpConfig {
         port: c.get<number>('port', 0),
         autoStart: c.get<boolean>('autoStart', true),
         requireAuth: c.get<boolean>('requireAuth', true),
-        autoUpdateMcpJson: c.get<boolean>('autoUpdateMcpJson', true),
+        autoRegisterClaude: c.get<boolean>('autoRegisterClaude', true),
+        claudePath: c.get<string>('claudePath', ''),
     };
 }

@@ -1,4 +1,6 @@
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { MCP_SERVER_NAME } from './config';
 
@@ -7,97 +9,98 @@ export interface ServerEndpoint {
     token?: string;
 }
 
-export interface McpJsonEntry {
-    type: 'http';
-    url: string;
-    headers?: Record<string, string>;
-}
-
-export function buildMcpJsonEntry(endpoint: ServerEndpoint): McpJsonEntry {
-    const entry: McpJsonEntry = { type: 'http', url: endpoint.url };
+/** Arguments for `claude mcp add` (local scope = only for the project directory it runs in). */
+export function buildClaudeAddArgs(endpoint: ServerEndpoint): string[] {
+    const args = ['mcp', 'add', '--scope', 'local', '--transport', 'http', MCP_SERVER_NAME, endpoint.url];
     if (endpoint.token) {
-        entry.headers = { Authorization: `Bearer ${endpoint.token}` };
+        args.push('--header', `Authorization: Bearer ${endpoint.token}`);
     }
-    return entry;
+    return args;
 }
 
+/** The same command as a copy-pasteable shell line. */
 export function buildClaudeAddCommand(endpoint: ServerEndpoint): string {
-    const header = endpoint.token ? ` --header "Authorization: Bearer ${endpoint.token}"` : '';
-    return `claude mcp add --transport http ${MCP_SERVER_NAME} ${endpoint.url}${header}`;
+    return ['claude', ...buildClaudeAddArgs(endpoint)].map(a => (/^[\w./:@=-]+$/.test(a) ? a : `"${a}"`)).join(' ');
 }
 
-async function readJsonObject(file: string): Promise<Record<string, unknown> | undefined> {
-    let text: string;
+const WINDOWS = process.platform === 'win32';
+
+async function isExecutable(file: string): Promise<boolean> {
     try {
-        text = await fs.readFile(file, 'utf8');
-    } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-            return undefined;
+        const stat = await fs.stat(file);
+        if (!stat.isFile()) {
+            return false;
         }
-        throw err;
-    }
-    if (!text.trim()) {
-        return {};
-    }
-    const parsed = JSON.parse(text) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error(`${file} does not contain a JSON object`);
-    }
-    return parsed as Record<string, unknown>;
-}
-
-export interface WriteResult {
-    file: string;
-    created: boolean;
-    changed: boolean;
-}
-
-/**
- * Upserts `mcpServers["vscode-java"]` in `<root>/.mcp.json`, keeping all other content.
- * With `onlyIfPresent`, does nothing unless the entry already exists.
- */
-export async function upsertMcpJson(root: string, endpoint: ServerEndpoint, onlyIfPresent = false): Promise<WriteResult | undefined> {
-    const file = path.join(root, '.mcp.json');
-    const existing = await readJsonObject(file);
-    const doc = existing ?? {};
-    const servers = (doc.mcpServers && typeof doc.mcpServers === 'object' ? doc.mcpServers : {}) as Record<string, unknown>;
-    if (onlyIfPresent && !(MCP_SERVER_NAME in servers)) {
-        return undefined;
-    }
-    const entry = buildMcpJsonEntry(endpoint);
-    const changed = JSON.stringify(servers[MCP_SERVER_NAME]) !== JSON.stringify(entry);
-    if (changed) {
-        servers[MCP_SERVER_NAME] = entry;
-        doc.mcpServers = servers;
-        await fs.writeFile(file, JSON.stringify(doc, null, 2) + '\n', 'utf8');
-    }
-    return { file, created: existing === undefined, changed };
-}
-
-/** True if `<root>` is a git work tree whose .gitignore does not mention .mcp.json. */
-export async function mcpJsonNeedsGitignore(root: string): Promise<boolean> {
-    try {
-        await fs.stat(path.join(root, '.git'));
+        if (!WINDOWS) {
+            await fs.access(file, fs.constants.X_OK);
+        }
+        return true;
     } catch {
         return false;
     }
-    let gitignore = '';
-    try {
-        gitignore = await fs.readFile(path.join(root, '.gitignore'), 'utf8');
-    } catch {
-        // no .gitignore yet
-    }
-    return !gitignore.split(/\r?\n/).some(l => /^\/?\.mcp\.json\s*$/.test(l.trim()));
 }
 
-export async function addMcpJsonToGitignore(root: string): Promise<void> {
-    const file = path.join(root, '.gitignore');
-    let content = '';
-    try {
-        content = await fs.readFile(file, 'utf8');
-    } catch {
-        // created below
+/**
+ * Locates the Claude Code CLI. VS Code started from a desktop launcher often has a
+ * reduced PATH, so the usual install locations are checked as well.
+ */
+export async function findClaude(configuredPath?: string): Promise<string | undefined> {
+    if (configuredPath) {
+        return (await isExecutable(configuredPath)) ? configuredPath : undefined;
     }
-    const prefix = content && !content.endsWith('\n') ? '\n' : '';
-    await fs.writeFile(file, `${content}${prefix}# Contains a local bearer token (vscode-java-mcp)\n.mcp.json\n`, 'utf8');
+    const home = os.homedir();
+    const dirs = [
+        ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean),
+        path.join(home, '.claude', 'local'),
+        path.join(home, '.local', 'bin'),
+        path.join(home, '.npm-global', 'bin'),
+        '/usr/local/bin',
+        '/opt/homebrew/bin',
+        ...(WINDOWS && process.env.APPDATA ? [path.join(process.env.APPDATA, 'npm')] : []),
+    ];
+    const names = WINDOWS ? ['claude.exe', 'claude.cmd'] : ['claude'];
+    for (const dir of dirs) {
+        for (const name of names) {
+            const candidate = path.join(dir, name);
+            if (await isExecutable(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    return undefined;
+}
+
+interface ExecResult {
+    code: number;
+    stdout: string;
+    stderr: string;
+}
+
+function run(file: string, args: string[], cwd: string): Promise<ExecResult> {
+    return new Promise(resolve => {
+        execFile(
+            file,
+            args,
+            // .cmd shims can only be started through a shell
+            { cwd, timeout: 60_000, windowsHide: true, shell: WINDOWS && file.toLowerCase().endsWith('.cmd') },
+            (err, stdout, stderr) => {
+                const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+                resolve({ code, stdout: String(stdout), stderr: String(stderr || (err && !stderr ? err.message : '')) });
+            },
+        );
+    });
+}
+
+/**
+ * Registers the server with Claude Code for the project directory `cwd`
+ * (`claude mcp remove` + `claude mcp add`, local scope), replacing an older registration.
+ */
+export async function registerWithClaude(claude: string, cwd: string, endpoint: ServerEndpoint): Promise<void> {
+    // Fails harmlessly when nothing is registered yet.
+    await run(claude, ['mcp', 'remove', '--scope', 'local', MCP_SERVER_NAME], cwd);
+    const result = await run(claude, buildClaudeAddArgs(endpoint), cwd);
+    if (result.code !== 0) {
+        const detail = (result.stderr || result.stdout).trim();
+        throw new Error(`'claude mcp add' failed (exit ${result.code})${detail ? `: ${detail}` : ''}`);
+    }
 }

@@ -55,8 +55,8 @@
         "category": "Java MCP"
       },
       {
-        "command": "vscodeJavaMcp.writeMcpJson",
-        "title": "Write/Update Workspace .mcp.json",
+        "command": "vscodeJavaMcp.registerWithClaude",
+        "title": "Register with Claude Code",
         "category": "Java MCP"
       },
       {
@@ -85,10 +85,15 @@
           "default": true,
           "description": "Require a bearer token on every MCP request."
         },
-        "vscodeJavaMcp.autoUpdateMcpJson": {
+        "vscodeJavaMcp.autoRegisterClaude": {
           "type": "boolean",
           "default": true,
-          "description": "When the server starts and the workspace .mcp.json already has a 'vscode-java' entry, update its URL and token."
+          "description": "When the server starts, register it with Claude Code by running 'claude mcp add' (local scope) in each workspace folder, if the Claude Code CLI is installed."
+        },
+        "vscodeJavaMcp.claudePath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Claude Code CLI. Empty searches PATH and the usual install locations."
         }
       }
     }
