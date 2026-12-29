@@ -8,6 +8,7 @@ export interface JavaMcpConfig {
     autoStart: boolean;
     requireAuth: boolean;
     autoRegisterClaude: boolean;
+    autoRegisterCopilot: boolean;
     claudePath: string;
 }
 
@@ -18,6 +19,7 @@ export function readConfig(): JavaMcpConfig {
         autoStart: c.get<boolean>('autoStart', true),
         requireAuth: c.get<boolean>('requireAuth', true),
         autoRegisterClaude: c.get<boolean>('autoRegisterClaude', true),
+        autoRegisterCopilot: c.get<boolean>('autoRegisterCopilot', true),
         claudePath: c.get<string>('claudePath', ''),
     };
 }

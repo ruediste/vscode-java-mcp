@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
+import { AGENT_SETUPS, AgentSetup } from './agents';
 import { generateToken } from './auth';
 import { buildClaudeAddCommand, findClaude, registerWithClaude, ServerEndpoint } from './claudeConfig';
-import { CONFIG_SECTION, readConfig } from './config';
+import { CONFIG_SECTION, MCP_SERVER_NAME, readConfig } from './config';
 import { JavaMcpHttpServer } from './mcpServer';
 import { initTagFilter } from './tools/tagFilter';
 import { initTestDiscovery } from './tools/testDiscovery';
@@ -30,6 +31,8 @@ class ServerController implements vscode.Disposable {
     private token?: string;
     private requireAuth = true;
     private readonly statusBar: vscode.StatusBarItem;
+    private readonly endpointChanged = new vscode.EventEmitter<void>();
+    readonly onDidChangeEndpoint = this.endpointChanged.event;
 
     constructor(
         private readonly context: vscode.ExtensionContext,
@@ -154,6 +157,36 @@ class ServerController implements vscode.Disposable {
         return true;
     }
 
+    /** Copies the configuration for an agent chosen by the user, and offers to open the file it belongs into. */
+    async connectAgent(): Promise<void> {
+        const endpoint = await this.ensureRunning();
+        if (!endpoint) {
+            return;
+        }
+        const setup = await vscode.window.showQuickPick<AgentSetup>(AGENT_SETUPS, {
+            title: 'Java MCP: Connect an AI agent',
+            placeHolder: 'Copies the configuration for the agent to the clipboard',
+        });
+        if (!setup) {
+            return;
+        }
+        await vscode.env.clipboard.writeText(setup.content(endpoint));
+        const folder = vscode.workspace.workspaceFolders?.[0];
+        if (!setup.file || !folder) {
+            void vscode.window.showInformationMessage(`Java MCP: copied to the clipboard. ${setup.instructions}`);
+            return;
+        }
+        const open = `Open ${setup.file}`;
+        const choice = await vscode.window.showInformationMessage(
+            `Java MCP: configuration for ${setup.label} copied to the clipboard. Paste it into ${setup.file}. ${setup.instructions} ` +
+                (endpoint.token ? 'It contains an access token, so do not commit it.' : ''),
+            open,
+        );
+        if (choice === open) {
+            await openOrCreate(vscode.Uri.joinPath(folder.uri, setup.file));
+        }
+    }
+
     async copyClaudeCommand(): Promise<void> {
         const endpoint = await this.ensureRunning();
         if (!endpoint) {
@@ -179,6 +212,7 @@ class ServerController implements vscode.Disposable {
         type Item = vscode.QuickPickItem & { run: () => Promise<void> };
         const items: Item[] = this.server
             ? [
+                  { label: '$(plug) Connect an AI agent...', run: () => this.connectAgent() },
                   { label: '$(copy) Copy claude mcp add command', run: () => this.copyClaudeCommand() },
                   { label: '$(sparkle) Register with Claude Code', run: async () => void (await this.registerWithClaude(true)) },
                   { label: '$(debug-restart) Restart server', run: () => this.restart() },
@@ -202,9 +236,10 @@ class ServerController implements vscode.Disposable {
     }
 
     private updateStatusBar(): void {
+        this.endpointChanged.fire();
         if (this.server) {
             this.statusBar.text = `$(plug) Java MCP: :${this.server.port}`;
-            this.statusBar.tooltip = `MCP server for Claude Code at ${this.server.url}`;
+            this.statusBar.tooltip = `MCP server for AI agents at ${this.server.url}`;
         } else {
             this.statusBar.text = '$(debug-disconnect) Java MCP';
             this.statusBar.tooltip = 'MCP server stopped';
@@ -213,8 +248,43 @@ class ServerController implements vscode.Disposable {
 
     dispose(): void {
         this.statusBar.dispose();
+        this.endpointChanged.dispose();
         void this.stop();
     }
+}
+
+/** Opens the file in an editor. A missing file is only created when the user saves it. */
+async function openOrCreate(uri: vscode.Uri): Promise<void> {
+    const exists = await vscode.workspace.fs.stat(uri).then(
+        () => true,
+        () => false,
+    );
+    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(exists ? uri : uri.with({ scheme: 'untitled' })));
+}
+
+/** Offers the server to the agents that use the MCP servers of VS Code, such as GitHub Copilot. */
+function registerWithVsCode(ctl: ServerController, version: string): vscode.Disposable {
+    const changed = new vscode.EventEmitter<void>();
+    return vscode.Disposable.from(
+        changed,
+        ctl.onDidChangeEndpoint(() => changed.fire()),
+        vscode.workspace.onDidChangeConfiguration(e => {
+            if (e.affectsConfiguration(`${CONFIG_SECTION}.autoRegisterCopilot`)) {
+                changed.fire();
+            }
+        }),
+        vscode.lm.registerMcpServerDefinitionProvider('vscodeJavaMcp.server', {
+            onDidChangeMcpServerDefinitions: changed.event,
+            provideMcpServerDefinitions: () => {
+                const endpoint = ctl.endpoint;
+                if (!endpoint || !readConfig().autoRegisterCopilot) {
+                    return [];
+                }
+                const headers: Record<string, string> = endpoint.token ? { Authorization: `Bearer ${endpoint.token}` } : {};
+                return [new vscode.McpHttpServerDefinition(MCP_SERVER_NAME, vscode.Uri.parse(endpoint.url), headers, version)];
+            },
+        }),
+    );
 }
 
 let controller: ServerController | undefined;
@@ -223,7 +293,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
     const output = vscode.window.createOutputChannel('Java MCP', { log: true });
     const ctl = new ServerController(context, output);
     controller = ctl;
-    context.subscriptions.push(output, ctl, initTestDiscovery());
+    context.subscriptions.push(output, ctl, initTestDiscovery(), registerWithVsCode(ctl, String(context.extension.packageJSON.version)));
 
     const register = (id: string, fn: () => Promise<void>, what: string) =>
         context.subscriptions.push(
@@ -240,6 +310,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
     register('vscodeJavaMcp.restartServer', () => ctl.restart(), 'restart the server');
     register('vscodeJavaMcp.copyClaudeCommand', () => ctl.copyClaudeCommand(), 'copy the command');
     register('vscodeJavaMcp.registerWithClaude', async () => void (await ctl.registerWithClaude(true)), 'register with Claude Code');
+    register('vscodeJavaMcp.connectAgent', () => ctl.connectAgent(), 'connect an agent');
     register('vscodeJavaMcp.showActions', () => ctl.showActions(), 'show actions');
 
     context.subscriptions.push(

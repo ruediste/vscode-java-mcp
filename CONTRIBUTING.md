@@ -18,6 +18,7 @@ npm run compile
 | `src/extension.ts` | Activation, server lifecycle, status bar, commands, Claude Code auto-registration |
 | `src/mcpServer.ts` | `node:http` server on 127.0.0.1, Host/Origin/bearer checks, stateless MCP handler |
 | `src/auth.ts` | Token generation and constant-time verification |
+| `src/agents.ts` | Configuration to copy for the agents that are connected by hand |
 | `src/claudeConfig.ts` | Finding the `claude` CLI and running `claude mcp add` |
 | `src/tools/diagnostics.ts` | `get_java_diagnostics` |
 | `src/tools/format.ts` | `format_java_files` |
@@ -51,6 +52,10 @@ curl -s http://127.0.0.1:<port>/mcp \
   -H "MCP-Protocol-Version: 2025-11-25" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_java_diagnostics","arguments":{}}}'
 ```
+
+### Adding an agent
+
+Add an entry to `AGENT_SETUPS` in `src/agents.ts`, the agent to the tables in the README, and a check to `test/suite/agents.test.ts`. Then verify with the real agent that it connects, for example with its `mcp list` command: the formats differ in details such as `url` and `httpUrl`.
 
 ## Tests
 
