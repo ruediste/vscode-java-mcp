@@ -33,7 +33,7 @@ export function enclosingDeclaration(symbols: vscode.DocumentSymbol[], position:
     return undefined;
 }
 
-async function describeLocations(locations: vscode.Location[]): Promise<Reference[]> {
+export async function describeLocations(locations: vscode.Location[]): Promise<Reference[]> {
     const files = new Map<string, { symbols: vscode.DocumentSymbol[]; lines: string[] }>();
     const result: Reference[] = [];
     for (const { uri, range } of locations) {
@@ -49,7 +49,7 @@ async function describeLocations(locations: vscode.Location[]): Promise<Referenc
 }
 
 /** VS Code returns Location or LocationLink. */
-const toLocation = (l: vscode.Location | vscode.LocationLink) => ('targetUri' in l ? new vscode.Location(l.targetUri, l.targetSelectionRange ?? l.targetRange) : l);
+export const toLocation = (l: vscode.Location | vscode.LocationLink) => ('targetUri' in l ? new vscode.Location(l.targetUri, l.targetSelectionRange ?? l.targetRange) : l);
 
 async function findReferences(input: { symbol: string; filePath?: string; line?: number }, kind: 'references' | 'implementations', maxResults: number) {
     const { doc, position } = await resolveSymbol(input);
@@ -132,7 +132,85 @@ async function getSource(symbol: string, filePath: string | undefined, full: boo
     return shorten(header + sources.join('\n\n'));
 }
 
+const KIND_NAMES: Partial<Record<vscode.SymbolKind, string>> = {
+    [vscode.SymbolKind.Interface]: 'interface',
+    [vscode.SymbolKind.Enum]: 'enum',
+    [vscode.SymbolKind.Struct]: 'record',
+    [vscode.SymbolKind.Property]: 'annotation',
+};
+
+/** A predicate for type names. The pattern can have wildcards, and a package or enclosing class in front. */
+export function typeFilter(pattern: string): (qualified: string) => boolean {
+    const dot = pattern.lastIndexOf('.');
+    if (dot < 0) {
+        return () => true;
+    }
+    const regExp = (glob: string) => glob.replace(/[.$+^()[\]{}|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    const outer = new RegExp(`(?:^|\\.)${regExp(pattern.slice(0, dot))}$`, 'i');
+    return name => outer.test(name.slice(0, Math.max(name.lastIndexOf('.'), 0)));
+}
+
+/** The better the match, the lower the number. */
+export function rankTypeName(name: string, query: string): number {
+    const [n, q] = [name.toLowerCase(), query.replace(/\*/g, '').toLowerCase()];
+    return name === query ? 0 : n === q ? 1 : n.startsWith(q) ? 2 : n.endsWith(q) ? 3 : n.includes(q) ? 4 : 5;
+}
+
+async function searchTypes(query: string, scope: 'all' | 'workspace', maxResults: number) {
+    const pattern = query.trim();
+    const simple = pattern.slice(pattern.lastIndexOf('.') + 1) || '*';
+    const accepts = typeFilter(pattern);
+    // Without wildcards, the server finds prefixes and camel case abbreviations.
+    const queries = /[*?]/.test(simple) ? [simple] : [simple, `*${simple}*`];
+    const found = new Map<string, { symbol: vscode.SymbolInformation; name: string; own: boolean; rank: number }>();
+    for (const q of queries) {
+        for (const symbol of (await vscode.commands.executeCommand<vscode.SymbolInformation[] | undefined>('vscode.executeWorkspaceSymbolProvider', q)) ?? []) {
+            const name = qualifiedName(symbol);
+            const own = symbol.location.uri.scheme === 'file';
+            // Several modules can have the same dependency.
+            const key = own ? `${name} ${symbol.location.uri.fsPath}` : name;
+            if (isType(symbol) && !found.has(key) && accepts(name) && (own || scope === 'all')) {
+                found.set(key, { symbol, name, own, rank: rankTypeName(name.slice(name.lastIndexOf('.') + 1), simple) });
+            }
+        }
+    }
+    const sorted = [...found.values()].sort((a, b) => Number(b.own) - Number(a.own) || a.rank - b.rank || a.name.length - b.name.length || a.name.localeCompare(b.name));
+    return {
+        total: sorted.length,
+        truncated: sorted.length > maxResults,
+        types: sorted.slice(0, maxResults).map(({ symbol, name, own }) => ({
+            name,
+            kind: KIND_NAMES[symbol.kind] ?? 'class',
+            ...(own ? { file: symbol.location.uri.fsPath, line: symbol.location.range.start.line + 1 } : { library: symbol.location.uri.path.split('/')[1] }),
+        })),
+    };
+}
+
 export function registerNavigationTools(server: McpServer): void {
+    server.registerTool(
+        'search_java_types',
+        {
+            title: 'Search Java classes by name',
+            description:
+                'Finds classes, interfaces, enums, records and annotations by a part of their name, in the workspace, its dependencies and the JDK. ' +
+                'Use it if you do not know the exact name or package, and get_java_source to see the members of a class. Classes of the workspace come first.',
+            inputSchema: z.object({
+                query: z
+                    .string()
+                    .regex(/[\p{L}_$]/u, 'must contain a letter')
+                    .describe("Part of the name ('Repository'), camel case abbreviation ('CHM' for ConcurrentHashMap), or pattern ('*Order*Service'). Can be restricted to a package: 'com.acme.*Service', 'java.util.*.*Map'."),
+                scope: z.enum(['all', 'workspace']).default('all').describe("'workspace' leaves out dependencies and the JDK."),
+                maxResults: z.number().int().min(1).max(500).default(30),
+            }),
+            annotations: { readOnlyHint: true, openWorldHint: false },
+        },
+        ({ query, scope, maxResults }) =>
+            toolResult(async () => {
+                await prepareJavaServer([]);
+                return searchTypes(query, scope, maxResults);
+            }),
+    );
+
     server.registerTool(
         'find_java_references',
         {

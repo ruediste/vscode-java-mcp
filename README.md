@@ -11,7 +11,10 @@ A VS Code extension that gives AI coding agents access to VS Code's live Java to
 | `move_java_files` | [Moves classes](#refactoring) to another package and updates the imports and qualified names. |
 | `find_java_references` | Finds the usages of a symbol, each with the method that contains it, or its implementations and overriding methods. |
 | `list_java_code_actions`, `apply_java_code_action` | [Quick fixes and code generators](#quick-fixes-and-generated-code) of the Java extension: add an import, implement missing methods, generate getters and constructors, and more. |
+| `delete_java_symbol` | [Deletes classes, methods or fields](#deleting-unused-code), but only if nothing uses them. |
+| `search_java_types` | Finds classes by a [part of their name](#looking-up-classes), in the workspace, its dependencies and the JDK. |
 | `get_java_source` | Returns the [API or source](#looking-up-classes) of a class in the workspace, its dependencies or the JDK. |
+| `start_java_debugging`, `continue_java_debugging`, `get_java_debug_state`, `set_java_breakpoints`, `stop_java_debugging` | [Debug](#debugging) tests, launch configurations, main classes and running programs, with breakpoints, stepping, variables and expressions. |
 
 The server runs inside the VS Code extension host, listens only on `127.0.0.1`, and handles each request statelessly using the MCP TypeScript SDK v2. Both 2025-era and 2026-era MCP clients are supported.
 
@@ -27,7 +30,7 @@ The server runs inside the VS Code extension host, listens only on `127.0.0.1`, 
 ## Requirements
 
 - VS Code 1.101+
-- `redhat.java` (Language Support for Java) and `vscjava.vscode-java-test` (Test Runner for Java), for example via the Extension Pack for Java.
+- `redhat.java` (Language Support for Java) and `vscjava.vscode-java-test` (Test Runner for Java), and `vscjava.vscode-java-debug` (Debugger for Java) for the debugging tools, for example via the Extension Pack for Java.
 - The Claude Code CLI (`claude`), only for the automatic registration with Claude Code.
 
 ## Connecting Claude Code
@@ -96,6 +99,7 @@ Keep in mind:
 - The server binds to `127.0.0.1` only.
 - Every request must have a `Host` header of `127.0.0.1:<port>` or `localhost:<port>`, which protects against DNS rebinding. Requests with a non-loopback `Origin` are rejected.
 - `/mcp` requires a random 256-bit bearer token, compared in constant time. Claude Code stores the token in its local configuration (`~/.claude.json`). For agents you connect yourself, it is in the file you pasted it into.
+- Agents that are connected can run code of your project: tests, programs, and expressions in the debugger. Your agent asks for permission before it calls a tool, unless you have allowed it.
 - `GET /health` returns `{ "status": "ok", "workspace": "<name>" }` without authentication and reveals no secrets.
 
 ## Diagnostics after a change
@@ -138,6 +142,45 @@ Not changed are strings, comments that don't link to the symbol, and other files
 
 Changing a method signature and extracting methods are not available, because the Java extension only offers them through dialogs.
 
+## Deleting unused code
+
+`delete_java_symbol` deletes classes, methods and fields together with their documentation, and a file if nothing is left in it. It refuses and returns the reason if:
+
+- something uses the code. Code that is only used by other unused code can be deleted together with it in one call.
+- a method overrides another one or is overridden.
+- it has annotations through which a framework can use it, such as `@Test`, `@Bean` or `@Entity`. The agent can override this with `allowAnnotated`.
+- it has a `main` method, or the name of a class is in a configuration file, such as XML, properties, YAML or `META-INF/services`.
+
+It compiles afterwards and undoes the deletion if there are new errors. Usages by reflection and by code outside of the workspace are not found, so be careful with libraries.
+
+## Debugging
+
+The debugging tools let an agent look at what really happens instead of guessing or adding print statements. They are made for few calls: `start_java_debugging` sets the breakpoints, starts the program, waits until it stops, and returns the stack, the local variables, the values of expressions and the output at once.
+
+| To debug | Pass |
+| --- | --- |
+| a test | `filePath`, and `testName` for a single method |
+| a launch configuration or compound of `launch.json` | `launchConfig` |
+| a program | `mainClass`, optionally with `args`, `vmArgs` and `env` |
+| a running JVM, started with `-agentlib:jdwp=...` | `attach` with the `port` |
+
+- **Failing tests:** without breakpoints, a debugged test stops where the exception is thrown. So `{"filePath": ".../OrderTest.java", "testName": "addsTax", "endSession": true}` shows the variables at the failure in one call.
+- **Breakpoints** are set on a line or on a method (`Foo#bar`), and can have a condition, a hit count, or a message to print instead of stopping. `stopOnExceptions` stops at exceptions by class name. Exceptions that are thrown and handled inside of libraries are skipped.
+- **Stepping:** `continue_java_debugging` continues, steps, runs to a line or pauses. With `count`, it repeats that and returns the expressions for each stop, for example for all iterations of a loop. Stepping into a method skips the classes of the JDK.
+- **Changing the code:** when `continue_java_debugging` gets `changedFiles`, it compiles them and replaces the classes in the running program first. A changed method that is being executed starts again. `restartFrame` goes back to the start of any method on the stack, so an agent can fix the code and repeat a failing test in the same session. Side effects of the first run stay.
+- **Variables** are shown with one level of fields by default. `depth` shows more. `get_java_debug_state` returns the variables of other stack frames and evaluates more expressions.
+
+The sessions are normal VS Code sessions. You see where the program is stopped and can step yourself, and the agent can also inspect a session that you have started. An agent doesn't start a new session while you are debugging, unless it asks for that explicitly.
+
+Things to know:
+
+- Evaluated expressions are executed in the program, with all side effects.
+- The agent's breakpoints appear in VS Code. They are removed when its sessions end. Yours are never removed, and the program stops at them too.
+- During a session of the agent, the classes of exceptions to stop at replace the ones in `java.debug.settings.exceptionBreakpoint`.
+- If there are compile errors in the workspace, `java.debug.settings.onBuildFailureProceed` is turned on in your user settings until the program has started. Otherwise VS Code would ask you whether to continue. `run_java_tests` does the same during the run.
+- The output is returned if the program uses the internal console. That is the default here, unless your launch configuration says otherwise. For compounds, set `"console": "internalConsole"` in their configurations.
+- The JVM can only replace the code inside of methods. After adding, removing or changing the signature of methods, fields or classes, the program has to be started again. The tool says so.
+
 ## Quick fixes and generated code
 
 `list_java_code_actions` returns what the light bulb in VS Code offers for a line, for example `Import 'BigDecimal' (java.math)`, `Add unimplemented methods` or `Generate Getter for 'size'`. `apply_java_code_action` applies one of them by its title. Actions that would open a dialog are left out.
@@ -147,6 +190,8 @@ To add all missing imports and remove the unused ones, `format_java_files` has t
 ## Looking up classes
 
 `get_java_source` prevents agents from guessing the API of a library or unpacking JAR files. `java.util.List` returns an outline with all accessible members, and `java.util.List#of` the source of a member with its documentation. The result matches the versions that your project uses. Classes without attached sources are decompiled.
+
+If the agent doesn't know the exact name, `search_java_types` finds classes by a part of it (`Repository`), an abbreviation (`CHM` for `ConcurrentHashMap`) or a pattern, optionally in a package (`com.acme.*Service`). The classes of the workspace come first.
 
 ## Formatting
 

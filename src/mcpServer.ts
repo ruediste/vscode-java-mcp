@@ -3,12 +3,15 @@ import type { AddressInfo } from 'node:net';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { isAllowedHost, isAllowedOrigin, verifyBearer } from './auth';
+import { cancelCall } from './tools/calls';
 import { registerCodeActionTools } from './tools/codeActions';
+import { registerDebuggerTools } from './tools/debugger';
+import { registerDeleteTool } from './tools/deleteSymbol';
 import { registerDiagnosticsTool } from './tools/diagnostics';
 import { registerFormatTool } from './tools/format';
 import { registerNavigationTools } from './tools/navigation';
 import { registerRefactorTools } from './tools/refactorTools';
-import { cancelTestCall, registerTestRunnerTool } from './tools/testRunner';
+import { registerTestRunnerTool } from './tools/testRunner';
 
 export const SERVER_VERSION = '0.3.0';
 
@@ -32,18 +35,22 @@ export function createJavaMcpServer(): McpServer {
                 "and format_java_files to format the Java files you edited with the user's formatter settings. " +
                 'Prefer rename_java_symbol, move_java_files and find_java_references to text search and replace, ' +
                 'list_java_code_actions and apply_java_code_action for quick fixes and generated code, ' +
-                'and get_java_source to look up the API of libraries and the JDK.',
+                'search_java_types to find classes by a part of their name, and get_java_source to look up the API of libraries and the JDK. ' +
+                'Delete unused code with delete_java_symbol, which checks that nothing uses it. ' +
+                'To find out why code misbehaves, start_java_debugging runs a test or program up to a breakpoint or exception and returns the stack and variables in one call.',
         },
     );
     registerDiagnosticsTool(server);
     registerFormatTool(server);
     registerTestRunnerTool(server);
     registerRefactorTools(server);
+    registerDeleteTool(server);
     registerCodeActionTools(server);
     registerNavigationTools(server);
+    registerDebuggerTools(server);
     server.server.setNotificationHandler('notifications/cancelled', ({ params }) => {
         if (params.requestId !== undefined) {
-            cancelTestCall(params.requestId);
+            cancelCall(params.requestId);
         }
     });
     return server;

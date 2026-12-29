@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { JUnitCase, parseJUnitXml, truncateStackTrace } from './junitXml';
+import { allowBuildErrors, filesWithErrors } from './buildErrors';
+import { trackCall } from './calls';
 import { extractOutcomes, isSerializedTestResult, TestStatus, VsCodeTestOutcome } from './testResults';
 import { JAVA_TEST_EXTENSION } from './javaExtension';
 import { resolveFilePath } from './paths';
@@ -159,7 +161,7 @@ export function summarizeJUnitCases(cases: JUnitCase[], summary: TestRunSummary)
     limitFailures(summary);
 }
 
-type TriggerResult = { label: string; results: unknown[]; usedRunAll: boolean; undiscovered?: string[]; single?: SingleTestsResult } | { error: string };
+type TriggerResult = { label: string; results: unknown[]; usedRunAll: boolean; undiscovered?: string[]; errors?: string[]; single?: SingleTestsResult } | { error: string };
 
 let activeRuns = 0;
 let filteredRunActive = false;
@@ -190,10 +192,10 @@ async function triggerFilteredRun(input: RunTestsInput, stop: AbortSignal): Prom
               : undefined;
         const undiscovered = javaTests ? await discoverNewTests(target?.fsPath, stop) : [];
         const folder = target && vscode.workspace.getWorkspaceFolder(target);
-        const result = tags.length
-            ? await withTagFilter(folder ? [folder] : (vscode.workspace.workspaceFolders ?? []), tags, () => triggerRun(input, stop))
-            : await triggerRun(input, stop);
-        return 'error' in result ? result : { ...result, undiscovered };
+        const run = () => allowBuildErrors(() => triggerRun(input, stop));
+        const errors = filesWithErrors();
+        const result = tags.length ? await withTagFilter(folder ? [folder] : (vscode.workspace.workspaceFolders ?? []), tags, run) : await run();
+        return 'error' in result ? result : { ...result, undiscovered, errors };
     } finally {
         activeRuns--;
         filteredRunActive = false;
@@ -300,37 +302,16 @@ export async function runJavaTests(input: RunTestsInput, signal: AbortSignal): P
     if (run.undiscovered?.length) {
         summary.note = `VS Code has not discovered the tests in these files, so they did not run: ${run.undiscovered.join(', ')}. ${summary.note ?? ''}`.trim();
     }
+    if (run.errors?.length) {
+        const listed = run.errors.slice(0, 5).join(', ') + (run.errors.length > 5 ? ', ...' : '');
+        summary.note = `The tests ran although there are compile errors, which can make them fail: ${listed}. ${summary.note ?? ''}`.trim();
+    }
     if (stopped) {
         summary.status = stopStatus;
         summary.note = `${stopReason} The results are incomplete.`;
     }
     summary.durationMs = Date.now() - startMs;
     return summary;
-}
-
-/** Running calls by JSON-RPC request id. Ids are only unique per client, so there can be several for one id. */
-const activeCalls = new Map<string | number, Set<AbortController>>();
-
-/**
- * Handles a client's `notifications/cancelled`. It arrives in an HTTP request of its own, and every
- * request gets a new McpServer, so the SDK cannot relate it to the running call.
- */
-export function cancelTestCall(requestId: string | number): void {
-    activeCalls.get(requestId)?.forEach(c => c.abort());
-}
-
-async function trackCall<T>(requestId: string | number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const controller = new AbortController();
-    const calls = activeCalls.get(requestId) ?? new Set();
-    activeCalls.set(requestId, calls.add(controller));
-    try {
-        return await fn(controller.signal);
-    } finally {
-        calls.delete(controller);
-        if (!calls.size) {
-            activeCalls.delete(requestId);
-        }
-    }
 }
 
 export function registerTestRunnerTool(server: McpServer): void {

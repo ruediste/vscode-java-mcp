@@ -46,14 +46,21 @@ suite('MCP HTTP server', () => {
         const names = (body.result.tools as Array<{ name: string }>).map(t => t.name).sort();
         assert.deepStrictEqual(names, [
             'apply_java_code_action',
+            'continue_java_debugging',
+            'delete_java_symbol',
             'find_java_references',
             'format_java_files',
+            'get_java_debug_state',
             'get_java_diagnostics',
             'get_java_source',
             'list_java_code_actions',
             'move_java_files',
             'rename_java_symbol',
             'run_java_tests',
+            'search_java_types',
+            'set_java_breakpoints',
+            'start_java_debugging',
+            'stop_java_debugging',
         ]);
     });
 

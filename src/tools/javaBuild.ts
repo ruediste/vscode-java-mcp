@@ -115,16 +115,16 @@ async function isNoticed(file: string): Promise<boolean> {
     return (!!seen && !seen.deleted && seen.time >= Math.floor(modified)) || Date.now() - modified > WATCHER_TIMEOUT_MS;
 }
 
-/** Waits until VS Code and the language server know the changes made on disk. */
-export async function waitForChanges(files: string[]): Promise<void> {
+/** Waits until VS Code and the language server know the changes made on disk. With `others`, not only those in `files`. */
+export async function waitForChanges(files: string[], others = !files.length): Promise<void> {
+    const delay = others ? sleep(WATCHER_DELAY_MS) : undefined;
     if (files.length) {
         const deadline = Date.now() + WATCHER_TIMEOUT_MS;
         while (Date.now() < deadline && !(await Promise.all(files.map(isNoticed))).every(Boolean)) {
             await sleep(POLL_MS);
         }
-    } else {
-        await sleep(WATCHER_DELAY_MS);
     }
+    await delay;
     for (;;) {
         await newFolderChanges;
         const wait = Math.max(0, ...[...changes.values()].map(c => c.time)) + NOTIFY_DELAY_MS - Date.now();
@@ -186,12 +186,12 @@ function unlessStopped<T>(promise: Thenable<T>, stop: AbortSignal): Promise<T | 
     return Promise.race([promise, stopped]);
 }
 
-async function build(files: string[], stop: AbortSignal): Promise<BuildStatus | undefined> {
+async function build(files: string[], stop: AbortSignal, others?: boolean): Promise<BuildStatus | undefined> {
     // While projects are being imported, the build command may never return.
     if (!(await unlessStopped(javaServerReady(SERVER_READY_TIMEOUT_MS), stop))) {
         return stop.aborted ? BuildStatus.Cancelled : undefined;
     }
-    await waitForChanges(files);
+    await waitForChanges(files, others);
     if (!dirty || stop.aborted) {
         return stop.aborted ? BuildStatus.Cancelled : undefined;
     }
@@ -218,11 +218,11 @@ let lastBuild: Promise<unknown> = Promise.resolve();
 
 /**
  * Waits for changes made on disk and builds the workspace incrementally if there are any. `files` are files known
- * to have changed. Returns undefined if there was nothing to build. Calls run one after the other, so that none
+ * to have changed; with `others`, there can be more. Returns undefined if there was nothing to build. Calls run one after the other, so that none
  * returns while a build with its changes is still running.
  */
-export function buildChanges(files: string[], stop: AbortSignal): Promise<BuildStatus | undefined> {
-    const result = lastBuild.then(() => build(files, stop));
+export function buildChanges(files: string[], stop: AbortSignal, others?: boolean): Promise<BuildStatus | undefined> {
+    const result = lastBuild.then(() => build(files, stop, others));
     lastBuild = result.catch(() => undefined);
     return result;
 }

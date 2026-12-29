@@ -23,11 +23,36 @@ export function rememberChange(file: string, deleted: boolean): void {
     }
 }
 
+/** VS Code's TestRunProfileKind for normal runs, as used by its commands. */
+const RUN_PROFILE = 2;
+
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** The ids of the tests that VS Code knows in the file. */
 async function testsInTree(file: string): Promise<unknown[]> {
     return (await vscode.commands.executeCommand<unknown[] | undefined>('vscode.testing.getTestsInFile', vscode.Uri.file(file))) ?? [];
+}
+
+/**
+ * The paths of ids of all tests in the file. Test Runner for Java looks up the methods of a class only when they are
+ * needed. Running a test that does not exist makes VS Code expand the class, without starting a run.
+ */
+export async function testPathsInFile(file: string): Promise<string[][]> {
+    const get = async () => (await testsInTree(file)) as string[][];
+    const expanded = new Set<string>();
+    let paths = await get();
+    for (;;) {
+        // A class with loaded nested classes can still lack its own methods.
+        const collapsed = paths.map(p => p.join('\0')).filter(id => !id.includes('#') && !expanded.has(id));
+        if (!collapsed.length) {
+            return paths;
+        }
+        for (const id of collapsed) {
+            expanded.add(id);
+            await vscode.commands.executeCommand('vscode.runTestsById', RUN_PROFILE, `${id}\0?`);
+        }
+        paths = await get();
+    }
 }
 
 /** Whether the file contains tests according to the language server. Undefined if the server does not know the file (yet). */
@@ -57,8 +82,8 @@ export async function discoverNewTests(target: string | undefined, stop: AbortSi
     if (target?.endsWith('.java')) {
         changedFiles.add(target);
     }
-    // A run started before a new test class is compiled finds no tests.
-    await buildChanges(target?.endsWith('.java') ? [target] : [], stop);
+    // A run started before a new test class is compiled finds no tests. Errors in other files matter too, see allowBuildErrors.
+    await buildChanges(target?.endsWith('.java') ? [target] : [], stop, true);
     const deadline = Date.now() + TIMEOUT_MS;
     const expired = () => stop.aborted || Date.now() > deadline;
 

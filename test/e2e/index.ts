@@ -3,6 +3,8 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { getApi, mcpRequest } from '../suite/helpers';
 import { callTool } from './callTool';
+import { checkDeleteAndSearch } from './cleanup';
+import { checkDebugger } from './debugger';
 import { checkRefactoring } from './refactoring';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -205,5 +207,7 @@ class HangTest {
 
     // 7. Refactoring, code actions and navigation.
     await checkRefactoring(project);
+    await checkDeleteAndSearch(project);
+    await checkDebugger(project);
     console.log('E2E PASSED');
 }

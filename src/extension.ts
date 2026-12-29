@@ -5,6 +5,7 @@ import { buildClaudeAddCommand, findClaude, registerWithClaude, ServerEndpoint }
 import { CONFIG_SECTION, MCP_SERVER_NAME, readConfig } from './config';
 import { JavaMcpHttpServer } from './mcpServer';
 import { initDocuments } from './tools/documents';
+import { initDebugger } from './tools/debugSessions';
 import { initJavaBuild } from './tools/javaBuild';
 import { initTagFilter } from './tools/tagFilter';
 
@@ -294,7 +295,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
     const output = vscode.window.createOutputChannel('Java MCP', { log: true });
     const ctl = new ServerController(context, output);
     controller = ctl;
-    context.subscriptions.push(output, ctl, initDocuments(), initJavaBuild(), registerWithVsCode(ctl, String(context.extension.packageJSON.version)));
+    context.subscriptions.push(output, ctl, initDocuments(), initJavaBuild(), initDebugger(), registerWithVsCode(ctl, String(context.extension.packageJSON.version)));
 
     const register = (id: string, fn: () => Promise<void>, what: string) =>
         context.subscriptions.push(

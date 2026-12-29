@@ -18,10 +18,12 @@ export interface Refactoring {
     changes: Map<string, TextChange[]>;
     /** Renamed files. Their text changes are listed under the old name. */
     renames: Array<{ from: string; to: string }>;
+    /** Deleted files. */
+    deletes?: string[];
 }
 
 export interface RefactoringResult {
-    changedFiles: Array<{ file: string; status: 'modified' | 'created' | 'renamed'; from?: string }>;
+    changedFiles: Array<{ file: string; status: 'modified' | 'created' | 'renamed' | 'deleted'; from?: string }>;
     /** Compile errors that did not exist before. */
     newErrors: JavaDiagnostic[];
     note?: string;
@@ -119,7 +121,7 @@ function checkAllowed(file: string): void {
 }
 
 /** Writes all changes, or none if anything fails. */
-export async function writeRefactoring({ changes, renames }: Refactoring): Promise<RefactoringResult['changedFiles']> {
+export async function writeRefactoring({ changes, renames, deletes = [] }: Refactoring): Promise<{ changedFiles: RefactoringResult['changedFiles']; undo: () => Promise<void> }> {
     const { fs } = vscode.workspace;
     const result: RefactoringResult['changedFiles'] = [];
     const steps: Array<{ run: () => Thenable<unknown>; undo: () => Thenable<unknown> }> = [];
@@ -159,19 +161,30 @@ export async function writeRefactoring({ changes, renames }: Refactoring): Promi
         }
     }
 
+    for (const file of deletes) {
+        checkAllowed(file);
+        const uri = vscode.Uri.file(file);
+        const original = await fs.readFile(uri);
+        steps.push({ run: () => fs.delete(uri), undo: () => fs.writeFile(uri, original) });
+        result.push({ file, status: 'deleted' });
+    }
+
     const done: typeof steps = [];
+    const undo = async () => {
+        for (const step of done.splice(0).reverse()) {
+            await step.undo().then(undefined, () => undefined);
+        }
+    };
     try {
         for (const step of steps) {
             await step.run();
             done.push(step);
         }
     } catch (err) {
-        for (const step of done.reverse()) {
-            await step.undo().then(undefined, () => undefined);
-        }
+        await undo();
         throw err;
     }
-    return result;
+    return { changedFiles: result, undo };
 }
 
 const currentErrors = () => collectJavaDiagnostics(vscode.languages.getDiagnostics(), { severity: 'error', maxResults: Infinity }).diagnostics;
@@ -191,14 +204,17 @@ export function findNewErrors(before: JavaDiagnostic[], after: JavaDiagnostic[],
     });
 }
 
-/** Computes a refactoring on the current state of the files, applies it and compiles. */
-export function refactor(files: string[], compute: () => Promise<Refactoring>): Promise<RefactoringResult> {
+/**
+ * Computes a refactoring on the current state of the files, applies it and compiles. With `undoOnErrors`, it is
+ * undone if that causes compile errors.
+ */
+export function refactor(files: string[], compute: () => Promise<Refactoring>, undoOnErrors = false): Promise<RefactoringResult> {
     return withDocuments(async () => {
         await prepareJavaServer(files);
         const before = currentErrors();
         const refactoring = await compute();
         await releaseDocuments();
-        const changedFiles = await writeRefactoring(refactoring);
+        const { changedFiles, undo } = await writeRefactoring(refactoring);
         if (!changedFiles.length) {
             throw new Error('There is nothing to change.');
         }
@@ -207,6 +223,15 @@ export function refactor(files: string[], compute: () => Promise<Refactoring>): 
             BUILD_TIMEOUT_MS,
         );
         const newErrors = findNewErrors(before, currentErrors(), refactoring.renames);
+        if (undoOnErrors && newErrors.length) {
+            await undo();
+            await updateDiagnostics(
+                changedFiles.map(f => f.file),
+                BUILD_TIMEOUT_MS,
+            );
+            const errors = newErrors.slice(0, 10).map(e => `${e.file}:${e.line}: ${e.message}`);
+            throw new Error(`This would cause ${newErrors.length} compile error${newErrors.length > 1 ? 's' : ''}, so it was undone:\n${errors.join('\n')}`);
+        }
         const notes = [note, newErrors.length > MAX_NEW_ERRORS ? `${newErrors.length} new errors, only the first ${MAX_NEW_ERRORS} are listed.` : undefined].filter(Boolean);
         return { changedFiles, newErrors: newErrors.slice(0, MAX_NEW_ERRORS), ...(notes.length ? { note: notes.join(' ') } : {}) };
     });

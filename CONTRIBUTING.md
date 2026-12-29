@@ -25,7 +25,11 @@ npm run compile
 | `src/tools/newFolders.ts` | Watching new nested folders, which VS Code misses on Linux |
 | `src/tools/refactorTools.ts`, `moveFiles.ts` | `rename_java_symbol`, `move_java_files` |
 | `src/tools/codeActions.ts` | `list_java_code_actions`, `apply_java_code_action`, organizing imports |
-| `src/tools/navigation.ts` | `find_java_references`, `get_java_source` |
+| `src/tools/deleteSymbol.ts` | `delete_java_symbol` |
+| `src/tools/navigation.ts` | `find_java_references`, `search_java_types`, `get_java_source` |
+| `src/tools/debugger.ts` | The debugging tools |
+| `src/tools/debugSessions.ts`, `debugState.ts` | Following debug sessions through the debug adapter protocol, reading the stack and variables |
+| `src/tools/buildErrors.ts` | Starting tests and programs in spite of compile errors, without a dialog |
 | `src/tools/documents.ts` | Opening documents for the language server without leaving them open |
 | `src/tools/refactoring.ts`, `textEdits.ts` | Writing changes to disk and finding new compile errors |
 | `src/tools/symbols.ts`, `symbolSpec.ts` | Finding symbols by name |
@@ -90,7 +94,7 @@ npm run e2e -- <java-project> <extensions-dir>
 - `<java-project>`: a Maven or Gradle project with exactly two JUnit 5+ tests: a passing one tagged `@Tag("fast")` and a failing one tagged `@Tag("slow")`.
 - `<extensions-dir>`: a folder with **copies** of `redhat.java`, `vscjava.vscode-java-test` and `vscjava.vscode-java-debug`, for example copied from `~/.vscode/extensions`.
 
-It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, only the passing test when filtering by tag, newly created test classes to be found, a temporary file to be formatted, a temporary hanging test (`HangTest.java`) to be stopped on timeout and on cancellation, and correct errors from `get_java_diagnostics` right after files are created, fixed and deleted, also in new nested folders. Finally, it checks the refactoring, code action and navigation tools with temporary classes in the package `refac` (`test/e2e/refactoring.ts`). It doesn't run in CI.
+It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, only the passing test when filtering by tag, newly created test classes to be found, a temporary file to be formatted, a temporary hanging test (`HangTest.java`) to be stopped on timeout and on cancellation, and correct errors from `get_java_diagnostics` right after files are created, fixed and deleted, also in new nested folders. Finally, it checks the refactoring, code action and navigation tools (`test/e2e/refactoring.ts`), deleting and searching (`cleanup.ts`), and the debugger (`debugger.ts`) with temporary classes in the packages `refac`, `del` and `dbg`. The debugger check needs a `java` command and a Maven project, and replaces `.vscode/launch.json` for its duration. It doesn't run in CI.
 
 The end-to-end check runs VS Code in test mode, which suppresses some dialogs. For example, `vscode.workspace.applyEdit` asks the user for confirmation when a Java file is renamed, but not in tests. Don't use it for such changes: it would block the agent.
 

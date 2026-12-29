@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { testPathsInFile } from './testDiscovery';
 import type { TestFailure } from './testRunner';
 
 /**
@@ -68,7 +69,7 @@ export async function runSingleTests(file: string, names: string[], stop: AbortS
     if (!vscode.lm.tools.some(t => t.name === TOOL)) {
         return { error: 'This version of VS Code cannot run single tests. Omit testNames to run the whole file.' };
     }
-    const items = await vscode.commands.executeCommand<string[][]>('vscode.testing.getTestsInFile', vscode.Uri.file(file));
+    const items = await testPathsInFile(file);
     const { matched, unknown } = matchTestNames(items.map(path => path[path.length - 1]), names);
     if (unknown.length) {
         return { error: `No such test method in ${file}: ${unknown.join(', ')}` };
