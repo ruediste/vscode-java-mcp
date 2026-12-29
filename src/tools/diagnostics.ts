@@ -2,6 +2,8 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
+import { updateDiagnostics } from './javaBuild';
+import { resolveFilePath } from './paths';
 
 export type SeverityFilter = 'error' | 'warning' | 'all';
 export type SeverityName = 'error' | 'warning' | 'info' | 'hint';
@@ -27,6 +29,8 @@ export interface DiagnosticsReport {
     totalWarnings: number;
     returned: number;
     truncated: boolean;
+    /** Set if the diagnostics may be incomplete or outdated. */
+    note?: string;
     diagnostics: JavaDiagnostic[];
 }
 
@@ -126,28 +130,6 @@ export function collectJavaDiagnostics(
     };
 }
 
-/** Resolves once no diagnostics change has happened for `quietMs`, or after `maxMs`. */
-export function waitForDiagnosticsToSettle(quietMs: number, maxMs = 10_000): Promise<void> {
-    if (quietMs <= 0) {
-        return Promise.resolve();
-    }
-    return new Promise(resolve => {
-        let quietTimer: NodeJS.Timeout;
-        const finish = () => {
-            clearTimeout(quietTimer);
-            clearTimeout(maxTimer);
-            sub.dispose();
-            resolve();
-        };
-        const maxTimer = setTimeout(finish, maxMs);
-        const sub = vscode.languages.onDidChangeDiagnostics(() => {
-            clearTimeout(quietTimer);
-            quietTimer = setTimeout(finish, quietMs);
-        });
-        quietTimer = setTimeout(finish, quietMs);
-    });
-}
-
 export function registerDiagnosticsTool(server: McpServer): void {
     server.registerTool(
         'get_java_diagnostics',
@@ -155,31 +137,36 @@ export function registerDiagnosticsTool(server: McpServer): void {
             title: 'Get Java diagnostics',
             description:
                 'Returns the Java compiler errors and warnings (from the Java language server, JDT LS) that VS Code currently shows in its Problems panel. ' +
-                'Faster than a CLI build. Line and column numbers are 1-based. After editing files, the default settle time lets the language server catch up.',
+                'Compiles pending changes first, which is faster than a CLI build. Line and column numbers are 1-based. After editing files, pass them in changedFiles.',
             inputSchema: z.object({
                 filePath: z.string().optional().describe('Only return diagnostics for this file (absolute, or relative to a workspace folder).'),
                 severity: z.enum(['error', 'warning', 'all']).default('all').describe("'all' also includes info and hint diagnostics."),
                 source: z.string().optional().describe("Only diagnostics from this source, e.g. 'Java'."),
                 maxResults: z.number().int().min(1).max(2000).default(200),
-                settleMs: z
-                    .number()
-                    .int()
-                    .min(0)
-                    .max(10_000)
-                    .default(1000)
-                    .describe('Wait until diagnostics have not changed for this many ms (max 10 s overall). 0 returns immediately.'),
+                changedFiles: z
+                    .array(z.string())
+                    .default([])
+                    .describe(
+                        'The files you have just created, edited or deleted (absolute, or relative to the workspace). The tool waits until these changes are compiled. ' +
+                            'Does not filter: errors they cause in other files are returned as well.',
+                    ),
+                timeoutSeconds: z.number().int().min(1).max(600).default(60).describe('Maximum time to wait for the build.'),
             }),
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
-        async ({ filePath, severity, source, maxResults, settleMs }) => {
-            await waitForDiagnosticsToSettle(settleMs);
-            const report = collectJavaDiagnostics(vscode.languages.getDiagnostics(), {
+        async ({ filePath, severity, source, maxResults, changedFiles, timeoutSeconds }) => {
+            const files = [...changedFiles, ...(filePath ? [filePath] : [])].map(resolveFilePath);
+            const note = await updateDiagnostics(files, timeoutSeconds * 1000);
+            const report: DiagnosticsReport = collectJavaDiagnostics(vscode.languages.getDiagnostics(), {
                 filePath,
                 severity,
                 source,
                 maxResults,
                 workspaceFolders: (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath),
             });
+            if (note) {
+                report.note = note;
+            }
             return {
                 content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
                 structuredContent: report as unknown as Record<string, unknown>,

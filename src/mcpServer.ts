@@ -3,8 +3,11 @@ import type { AddressInfo } from 'node:net';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { isAllowedHost, isAllowedOrigin, verifyBearer } from './auth';
+import { registerCodeActionTools } from './tools/codeActions';
 import { registerDiagnosticsTool } from './tools/diagnostics';
 import { registerFormatTool } from './tools/format';
+import { registerNavigationTools } from './tools/navigation';
+import { registerRefactorTools } from './tools/refactorTools';
 import { cancelTestCall, registerTestRunnerTool } from './tools/testRunner';
 
 export const SERVER_VERSION = '0.3.0';
@@ -24,14 +27,20 @@ export function createJavaMcpServer(): McpServer {
         {
             instructions:
                 'Live Java tooling from the VS Code instance that has this workspace open. ' +
-                'Use get_java_diagnostics to check for compile errors after editing Java files (faster than a CLI build), ' +
+                'Use get_java_diagnostics to check for compile errors after editing Java files (faster than a CLI build; pass the edited files in changedFiles), ' +
                 'run_java_tests to run JUnit tests through VS Code, ' +
-                "and format_java_files to format the Java files you edited with the user's formatter settings.",
+                "and format_java_files to format the Java files you edited with the user's formatter settings. " +
+                'Prefer rename_java_symbol, move_java_files and find_java_references to text search and replace, ' +
+                'list_java_code_actions and apply_java_code_action for quick fixes and generated code, ' +
+                'and get_java_source to look up the API of libraries and the JDK.',
         },
     );
     registerDiagnosticsTool(server);
     registerFormatTool(server);
     registerTestRunnerTool(server);
+    registerRefactorTools(server);
+    registerCodeActionTools(server);
+    registerNavigationTools(server);
     server.server.setNotificationHandler('notifications/cancelled', ({ params }) => {
         if (params.requestId !== undefined) {
             cancelTestCall(params.requestId);

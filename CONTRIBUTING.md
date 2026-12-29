@@ -20,8 +20,15 @@ npm run compile
 | `src/auth.ts` | Token generation and constant-time verification |
 | `src/agents.ts` | Configuration to copy for the agents that are connected by hand |
 | `src/claudeConfig.ts` | Finding the `claude` CLI and running `claude mcp add` |
-| `src/tools/diagnostics.ts` | `get_java_diagnostics` |
+| `src/tools/diagnostics.ts`, `javaBuild.ts` | `get_java_diagnostics`, building before returning the diagnostics |
 | `src/tools/format.ts` | `format_java_files` |
+| `src/tools/newFolders.ts` | Watching new nested folders, which VS Code misses on Linux |
+| `src/tools/refactorTools.ts`, `moveFiles.ts` | `rename_java_symbol`, `move_java_files` |
+| `src/tools/codeActions.ts` | `list_java_code_actions`, `apply_java_code_action`, organizing imports |
+| `src/tools/navigation.ts` | `find_java_references`, `get_java_source` |
+| `src/tools/documents.ts` | Opening documents for the language server without leaving them open |
+| `src/tools/refactoring.ts`, `textEdits.ts` | Writing changes to disk and finding new compile errors |
+| `src/tools/symbols.ts`, `symbolSpec.ts` | Finding symbols by name |
 | `src/tools/testRunner.ts`, `testDiscovery.ts`, `singleTests.ts`, `tagFilter.ts`, `testResults.ts`, `junitXml.ts` | `run_java_tests`, finding new tests, single tests, tag filter and result parsing |
 | `test/suite/` | Integration tests (Mocha, run inside VS Code) |
 | `test/e2e/` | Manual end-to-end check against the real Java extensions |
@@ -83,7 +90,9 @@ npm run e2e -- <java-project> <extensions-dir>
 - `<java-project>`: a Maven or Gradle project with exactly two JUnit 5+ tests: a passing one tagged `@Tag("fast")` and a failing one tagged `@Tag("slow")`.
 - `<extensions-dir>`: a folder with **copies** of `redhat.java`, `vscjava.vscode-java-test` and `vscjava.vscode-java-debug`, for example copied from `~/.vscode/extensions`.
 
-It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, only the passing test when filtering by tag, newly created test classes to be found, a temporary file to be formatted, a temporary hanging test (`HangTest.java`) to be stopped on timeout and on cancellation, and an injected compile error at line 4 from `get_java_diagnostics`. It doesn't run in CI.
+It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, only the passing test when filtering by tag, newly created test classes to be found, a temporary file to be formatted, a temporary hanging test (`HangTest.java`) to be stopped on timeout and on cancellation, and correct errors from `get_java_diagnostics` right after files are created, fixed and deleted, also in new nested folders. Finally, it checks the refactoring, code action and navigation tools with temporary classes in the package `refac` (`test/e2e/refactoring.ts`). It doesn't run in CI.
+
+The end-to-end check runs VS Code in test mode, which suppresses some dialogs. For example, `vscode.workspace.applyEdit` asks the user for confirmation when a Java file is renamed, but not in tests. Don't use it for such changes: it would block the agent.
 
 Unless the project's `.vscode/settings.json` sets `"vscodeJavaMcp.autoRegisterClaude": false`, this check also registers the project with your real Claude Code configuration.
 

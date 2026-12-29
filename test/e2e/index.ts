@@ -2,13 +2,8 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { getApi, mcpRequest } from '../suite/helpers';
-
-async function callTool(name: string, args: Record<string, unknown>): Promise<any> {
-    const info = (await getApi()).getServerInfo();
-    const { status, body } = await mcpRequest(info.url!, info.token, 'tools/call', { name, arguments: args });
-    assert.strictEqual(status, 200, JSON.stringify(body));
-    return JSON.parse(body.result.content[0].text);
-}
+import { callTool } from './callTool';
+import { checkRefactoring } from './refactoring';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -158,22 +153,57 @@ class HangTest {
     }
 
     // 6. Diagnostics: introduce a compile error and read it back.
-    const broken = path.join(project, 'src', 'main', 'java', 'com', 'example', 'Broken.java');
-    await fs.writeFile(broken, 'package com.example;\n\npublic class Broken {\n    int x = "not an int";\n}\n');
+    // The first answer after each change on disk must be right.
+    const mainDir = path.join(project, 'src', 'main', 'java', 'com', 'example');
+    const broken = path.join(mainDir, 'Broken.java');
+    const user = path.join(mainDir, 'User.java');
+    const diagnose = async (args: Record<string, unknown>) => {
+        const report = await callTool('get_java_diagnostics', { severity: 'error', ...args });
+        console.log('get_java_diagnostics:', JSON.stringify(report));
+        assert.strictEqual(report.note, undefined);
+        return report.diagnostics.map((d: any) => `${path.basename(d.file)}:${d.line}`);
+    };
     try {
-        let report: any;
-        for (let i = 0; i < 30; i++) {
-            report = await callTool('get_java_diagnostics', { filePath: broken, severity: 'error', settleMs: 1000 });
-            console.log('get_java_diagnostics:', JSON.stringify(report));
-            if (report.totalErrors > 0) {
-                break;
-            }
-            await sleep(2000);
+        for (const how of ['changedFiles', 'filePath', 'nothing']) {
+            const args = how === 'changedFiles' ? { changedFiles: [broken] } : how === 'filePath' ? { filePath: broken } : {};
+            await fs.writeFile(broken, 'package com.example;\n\npublic class Broken {\n    int x = "not an int";\n}\n');
+            assert.deepStrictEqual(await diagnose(args), ['Broken.java:4'], how);
+            await fs.writeFile(broken, 'package com.example;\n\npublic class Broken {\n    static int x() { return 1; }\n}\n');
+            assert.deepStrictEqual(await diagnose(args), [], how);
         }
-        assert.ok(report.totalErrors >= 1);
-        assert.strictEqual(report.diagnostics[0].line, 4);
+        // An error caused in another file, and by deleting a file.
+        await fs.writeFile(user, 'package com.example;\nclass User {\n    int y = Broken.x();\n}\n');
+        assert.deepStrictEqual(await diagnose({ changedFiles: [user] }), []);
+        await fs.rm(broken);
+        assert.deepStrictEqual(await diagnose({ changedFiles: [broken] }), ['User.java:3']);
+        await fs.rm(user);
+
+        // Nested new folders, which the file watcher of VS Code misses on Linux.
+        const nested = path.join(mainDir, 'n1', 'n2', 'n3', 'Nested.java');
+        const nestedTest = path.join(testDir, 'n1', 'n2', 'NestedTest.java');
+        for (const how of ['changedFiles', 'nothing']) {
+            const args = how === 'changedFiles' ? { changedFiles: [nested] } : {};
+            await fs.mkdir(path.dirname(nested), { recursive: true });
+            await fs.writeFile(nested, 'package com.example.n1.n2.n3;\nclass Nested {\n    int x = "a";\n}\n');
+            assert.deepStrictEqual(await diagnose(args), ['Nested.java:3'], how);
+            await fs.writeFile(nested, 'package com.example.n1.n2.n3;\nclass Nested {\n    int x = 1;\n}\n');
+            assert.deepStrictEqual(await diagnose(args), [], how);
+            await fs.rm(path.join(mainDir, 'n1'), { recursive: true });
+            assert.deepStrictEqual(await diagnose(args), [], how);
+        }
+        await fs.mkdir(path.dirname(nestedTest), { recursive: true });
+        await fs.writeFile(nestedTest, 'package com.example.n1.n2;\nclass NestedTest {\n    @org.junit.jupiter.api.Test void a() {}\n}\n');
+        const withNested = await callTool('run_java_tests', { scope: 'all' });
+        console.log('run_java_tests nested:', JSON.stringify(withNested));
+        assert.strictEqual(withNested.passed, 2);
     } finally {
+        await fs.rm(path.join(mainDir, 'n1'), { recursive: true, force: true });
+        await fs.rm(path.join(testDir, 'n1'), { recursive: true, force: true });
         await fs.rm(broken, { force: true });
+        await fs.rm(user, { force: true });
     }
+
+    // 7. Refactoring, code actions and navigation.
+    await checkRefactoring(project);
     console.log('E2E PASSED');
 }

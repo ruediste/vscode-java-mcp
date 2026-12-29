@@ -3,6 +3,7 @@ import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { JUnitCase, parseJUnitXml, truncateStackTrace } from './junitXml';
 import { extractOutcomes, isSerializedTestResult, TestStatus, VsCodeTestOutcome } from './testResults';
+import { JAVA_TEST_EXTENSION } from './javaExtension';
 import { resolveFilePath } from './paths';
 import { runSingleTests, SingleTestsResult } from './singleTests';
 import { withTagFilter } from './tagFilter';
@@ -12,7 +13,6 @@ export const DEFAULT_REPORT_GLOB = '**/{TEST-*.xml,test-results/**/*.xml}';
 const MAX_FAILURES_LISTED = 50;
 /** How long to wait for a cancelled run to end. */
 const CANCEL_GRACE_MS = 15_000;
-const JAVA_TEST_EXTENSION = 'vscjava.vscode-java-test';
 
 export interface TestFailure {
     test: string;

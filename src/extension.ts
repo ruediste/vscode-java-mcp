@@ -4,8 +4,9 @@ import { generateToken } from './auth';
 import { buildClaudeAddCommand, findClaude, registerWithClaude, ServerEndpoint } from './claudeConfig';
 import { CONFIG_SECTION, MCP_SERVER_NAME, readConfig } from './config';
 import { JavaMcpHttpServer } from './mcpServer';
+import { initDocuments } from './tools/documents';
+import { initJavaBuild } from './tools/javaBuild';
 import { initTagFilter } from './tools/tagFilter';
-import { initTestDiscovery } from './tools/testDiscovery';
 
 const LAST_PORT_KEY = 'vscodeJavaMcp.lastPort';
 
@@ -293,7 +294,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<JavaMc
     const output = vscode.window.createOutputChannel('Java MCP', { log: true });
     const ctl = new ServerController(context, output);
     controller = ctl;
-    context.subscriptions.push(output, ctl, initTestDiscovery(), registerWithVsCode(ctl, String(context.extension.packageJSON.version)));
+    context.subscriptions.push(output, ctl, initDocuments(), initJavaBuild(), registerWithVsCode(ctl, String(context.extension.packageJSON.version)));
 
     const register = (id: string, fn: () => Promise<void>, what: string) =>
         context.subscriptions.push(

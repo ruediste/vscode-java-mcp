@@ -55,7 +55,7 @@ suite('get_java_diagnostics', () => {
         const info = (await getApi()).getServerInfo();
         const { status, body } = await mcpRequest(info.url!, info.token, 'tools/call', {
             name: 'get_java_diagnostics',
-            arguments: { filePath: 'src/main/java/com/example/Hello.java', settleMs: 0 },
+            arguments: { filePath: 'src/main/java/com/example/Hello.java' },
         });
         assert.strictEqual(status, 200, JSON.stringify(body));
         const report = JSON.parse(body.result.content[0].text);

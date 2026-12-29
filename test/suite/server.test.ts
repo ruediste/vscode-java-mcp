@@ -44,7 +44,17 @@ suite('MCP HTTP server', () => {
         const { status, body } = await mcpRequest(info.url!, info.token, 'tools/list');
         assert.strictEqual(status, 200, JSON.stringify(body));
         const names = (body.result.tools as Array<{ name: string }>).map(t => t.name).sort();
-        assert.deepStrictEqual(names, ['format_java_files', 'get_java_diagnostics', 'run_java_tests']);
+        assert.deepStrictEqual(names, [
+            'apply_java_code_action',
+            'find_java_references',
+            'format_java_files',
+            'get_java_diagnostics',
+            'get_java_source',
+            'list_java_code_actions',
+            'move_java_files',
+            'rename_java_symbol',
+            'run_java_tests',
+        ]);
     });
 
     test('refuses a tag filter when Test Runner for Java is missing', async () => {

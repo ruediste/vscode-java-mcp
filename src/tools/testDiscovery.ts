@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { buildChanges } from './javaBuild';
 
 /**
  * Test Runner for Java misses tests in files created on disk while VS Code is running: it asks the Java
@@ -8,19 +9,18 @@ import * as vscode from 'vscode';
  */
 const changedFiles = new Set<string>();
 
-/** VS Code reports changes on disk with a delay. */
-const WATCHER_DELAY_MS = 500;
 const POLL_MS = 200;
 const TIMEOUT_MS = 10_000;
 /** With more changed files, refresh without checking each of them. */
 const MAX_CHECKED_FILES = 100;
 
-export function initTestDiscovery(): vscode.Disposable {
-    const watcher = vscode.workspace.createFileSystemWatcher('**/*.java');
-    watcher.onDidCreate(uri => changedFiles.add(uri.fsPath));
-    watcher.onDidChange(uri => changedFiles.add(uri.fsPath));
-    watcher.onDidDelete(uri => changedFiles.delete(uri.fsPath));
-    return watcher;
+/** Called for each .java file that was created, changed or deleted. */
+export function rememberChange(file: string, deleted: boolean): void {
+    if (deleted) {
+        changedFiles.delete(file);
+    } else {
+        changedFiles.add(file);
+    }
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -31,7 +31,7 @@ async function testsInTree(file: string): Promise<unknown[]> {
 }
 
 /** Whether the file contains tests according to the language server. Undefined if the server does not know the file (yet). */
-async function containsTests(file: string): Promise<boolean | undefined> {
+export async function containsTests(file: string): Promise<boolean | undefined> {
     try {
         const types = await vscode.commands.executeCommand<unknown[] | undefined>(
             'java.execute.workspaceCommand',
@@ -56,9 +56,9 @@ function isInside(file: string, target: string): boolean {
 export async function discoverNewTests(target: string | undefined, stop: AbortSignal): Promise<string[]> {
     if (target?.endsWith('.java')) {
         changedFiles.add(target);
-    } else {
-        await sleep(WATCHER_DELAY_MS);
     }
+    // A run started before a new test class is compiled finds no tests.
+    await buildChanges(target?.endsWith('.java') ? [target] : [], stop);
     const deadline = Date.now() + TIMEOUT_MS;
     const expired = () => stop.aborted || Date.now() > deadline;
 
