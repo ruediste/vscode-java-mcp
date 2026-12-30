@@ -1,5 +1,7 @@
 # Java MCP Bridge for AI agents
 
+![An agent finds a bug with a breakpoint and fixes it in the running program](docs/demo.webp)
+
 A VS Code extension that gives AI coding agents access to VS Code's live Java tooling over a local [MCP](https://modelcontextprotocol.io) server:
 
 | Tool | What it does |
