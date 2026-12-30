@@ -5,7 +5,7 @@ A VS Code extension that gives AI coding agents access to VS Code's live Java to
 | Tool | What it does |
 | --- | --- |
 | `get_java_diagnostics` | Returns the compiler errors and warnings that the Java language server (JDT LS, from **Extension Pack for Java**) shows in the Problems panel, [including changes made a moment ago](#diagnostics-after-a-change). Faster than a CLI build. Positions are 1-based. |
-| `run_java_tests` | Runs tests through VS Code's Test Runner (**Test Runner for Java**) and returns a pass/fail summary with each failing test's file and line. Can be limited to a file or folder, to [single test methods](#running-single-tests) and to [JUnit tags](#filtering-tests-by-tag). |
+| `run_java_tests` | Runs tests through VS Code's Test Runner (**Test Runner for Java**) and returns a pass/fail summary with each failing test's file and line. Can be limited to a file or folder, to [several files](#running-several-files), to [single test methods](#running-single-tests) and to [JUnit tags](#filtering-tests-by-tag). |
 | `format_java_files` | [Formats Java files](#formatting) with the Java extension and your formatter settings, and saves them. Can also organize the imports. |
 | `rename_java_symbol` | [Renames](#refactoring) a class, method, field, parameter or local variable everywhere in the workspace, including overriding methods and the file of a class. |
 | `move_java_files` | [Moves classes](#refactoring) to another package and updates the imports and qualified names. |
@@ -117,15 +117,27 @@ If the result may be incomplete, the `note` field says so. This is the case if:
 - a changed file is not in the workspace that is open in VS Code, for example in another Git worktree. Such files are not compiled.
 - VS Code doesn't report changes of a file, for example because of `files.watcherExclude`.
 
+## Running several files
+
+Pass the test files in `filePaths`, for example `{"filePaths": ["src/test/java/com/example/CalculatorTest.java", "src/test/java/com/example/ParserTest.java"]}`. This is faster than one call per file, because the tests of a project run in the same JVM (one for each test framework).
+
+- The result includes the failure messages and stack traces.
+- `testNames` runs the methods with these names in all of the files. `tags` works as usual.
+- `timeoutSeconds` applies to the whole call. When it expires, the results so far are not available.
+- Disabled tests, and those excluded by `tags`, are counted as `notRun`.
+- If a file doesn't exist or contains no tests, nothing runs and the `note` names the file.
+
+This uses the `runTests` tool built into VS Code. In versions that don't have it, the files run one after another, each in its own JVM, and without failure messages.
+
 ## Running single tests
 
 Pass `testNames` together with the `.java` file in `filePath`, for example `{"filePath": "src/test/java/com/example/CalculatorTest.java", "testNames": ["addsNumbers"]}`. Names must match the method name exactly; all overloads and all methods with that name in nested classes run.
 
-Unlike other runs, the result includes the failure messages and stack traces. This uses the `runTests` tool built into VS Code. In versions that don't have it, the call returns an explanation instead.
+As with `filePaths`, the result includes the failure messages and stack traces. This uses the `runTests` tool built into VS Code. In versions that don't have it, the call returns an explanation instead.
 
 ## Filtering tests by tag
 
-`run_java_tests` accepts a `tags` list, for example `["fast", "!db"]`. It runs the tests that have at least one of the listed `@Tag`s and none of those prefixed with `!`. It can be combined with `scope` and `filePath`.
+`run_java_tests` accepts a `tags` list, for example `["fast", "!db"]`. It runs the tests that have at least one of the listed `@Tag`s and none of those prefixed with `!`. It can be combined with `scope`, `filePath` and `filePaths`.
 
 - Tags work for JUnit 5 and later. Test Runner for Java ignores them for JUnit 4 and TestNG, so those tests still run.
 - Test Runner for Java only reads tags from its `java.test.config` setting. The extension therefore changes `.vscode/settings.json` for the duration of the run and restores it afterwards (on the next start, if VS Code was closed during the run). `filters.tags` in your own configuration is replaced for that run.
@@ -212,17 +224,17 @@ The agent is told about the tool and decides when to call it. To have files form
 
 A run started by `run_java_tests` is cancelled when:
 
-- `timeoutSeconds` (default 120) expires. The call then returns `status: "timeout"` with the results so far.
+- `timeoutSeconds` (default 120) expires. The call then returns `status: "timeout"` with the results so far, except for runs with `filePaths` or `testNames`.
 - The agent cancels the call, for example when you interrupt it, or the connection drops.
 
-VS Code can't cancel a single run before it has finished, so this cancels **all** test runs in that VS Code window, including those you started yourself.
+Runs with `filePaths` or `testNames` are cancelled on their own. For other runs, VS Code offers no way to cancel a single one, so this cancels **all** test runs in that VS Code window, including those you started yourself.
 
 ## How test results are collected
 
 The Test Runner for Java extension has no public API for reading results, and VS Code's `vscode.tests.testResults` is a proposed API. The extension therefore runs tests through VS Code's `testing.run.uri` / `testing.runCurrentFile` commands. Once the run finishes, these commands return its result with each test's state and location.
 
 - **New files:** Test Runner for Java misses test classes that were created on disk while VS Code is running. If files changed since the last run contain tests that VS Code doesn't know, the extension refreshes the tests first.
-- **Failure messages:** VS Code leaves the failure messages out of this result, except when [running single tests](#running-single-tests). If fresh JUnit XML reports exist (Maven Surefire `TEST-*.xml`, Gradle `test-results/**/*.xml`, configurable through `reportGlob`), their messages and shortened stack traces are added to the matching failures.
+- **Failure messages:** VS Code leaves the failure messages out of this result, except when running [several files](#running-several-files) or [single tests](#running-single-tests). If fresh JUnit XML reports exist (Maven Surefire `TEST-*.xml`, Gradle `test-results/**/*.xml`, configurable through `reportGlob`), their messages and shortened stack traces are added to the matching failures.
 - **No results:** if VS Code returns no result, the tool falls back to `testing.runAll` and the JUnit XML reports, and says so in the `note` field.
 
 ## Contributing

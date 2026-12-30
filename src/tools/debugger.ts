@@ -319,7 +319,7 @@ async function prepareStart(input: StartInput, stop: AbortSignal): Promise<{ sta
             throw new Error('filePath must be the .java file with the test.');
         }
         await checkExists(file);
-        await discoverNewTests(file, stop);
+        await discoverNewTests([file], stop);
         const paths = await testPathsInFile(file);
         if (!paths.length) {
             throw new Error(`There are no tests in ${file}.`);

@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
@@ -7,7 +8,7 @@ import { trackCall } from './calls';
 import { extractOutcomes, isSerializedTestResult, TestStatus, VsCodeTestOutcome } from './testResults';
 import { JAVA_TEST_EXTENSION } from './javaExtension';
 import { resolveFilePath } from './paths';
-import { runSingleTests, SingleTestsResult } from './singleTests';
+import { canRunTestFiles, runTestFiles, SingleTestsResult } from './singleTests';
 import { withTagFilter } from './tagFilter';
 import { discoverNewTests } from './testDiscovery';
 
@@ -46,7 +47,9 @@ export interface TestRunSummary {
 export interface RunTestsInput {
     scope: 'all' | 'activeFile';
     filePath?: string;
-    /** Test methods in filePath. */
+    /** Test files to run together. Cannot be combined with filePath. */
+    filePaths?: string[];
+    /** Test methods in filePath or filePaths. */
     testNames?: string[];
     /** JUnit 5+ tags; a leading '!' excludes the tag. */
     tags?: string[];
@@ -71,6 +74,15 @@ async function cancelRuns(run: Promise<unknown>): Promise<boolean> {
         await Promise.race([end, new Promise(r => setTimeout(r, 500))]);
     }
     return ended;
+}
+
+/** Waits for a run that is being cancelled. Returns false if it did not end in time. */
+function endsInTime(run: Promise<unknown>): Promise<boolean> {
+    const end = run.then(
+        () => true,
+        () => true,
+    );
+    return Promise.race([end, new Promise<boolean>(r => setTimeout(() => r(false), CANCEL_GRACE_MS))]);
 }
 
 async function findFreshReports(glob: string, sinceMs: number): Promise<{ files: string[]; cases: JUnitCase[] }> {
@@ -163,6 +175,36 @@ export function summarizeJUnitCases(cases: JUnitCase[], summary: TestRunSummary)
 
 type TriggerResult = { label: string; results: unknown[]; usedRunAll: boolean; undiscovered?: string[]; errors?: string[]; single?: SingleTestsResult } | { error: string };
 
+/** Whether the run uses `runTestFiles`, which can be cancelled on its own. */
+const usesTool = (input: RunTestsInput) => !!input.testNames?.length || (!!input.filePaths && canRunTestFiles());
+
+/** The absolute paths of `filePaths`, without duplicates. */
+const resolveFilePaths = (input: RunTestsInput) => [...new Set((input.filePaths ?? []).map(resolveFilePath).map(f => path.normalize(f)))];
+
+async function checkInput(input: RunTestsInput): Promise<string | undefined> {
+    if (input.filePath && input.filePaths) {
+        return 'Pass either filePath or filePaths, not both.';
+    }
+    if (input.testNames?.length && !input.filePaths && !input.filePath?.endsWith('.java')) {
+        return 'testNames requires filePath or filePaths to be the .java files with the tests.';
+    }
+    const files = resolveFilePaths(input);
+    const notJava = files.filter(f => !f.endsWith('.java'));
+    if (notJava.length) {
+        return `filePaths must be .java files: ${notJava.join(', ')}. To run a folder, pass it in filePath.`;
+    }
+    const exists = await Promise.all(
+        files.map(f =>
+            vscode.workspace.fs.stat(vscode.Uri.file(f)).then(
+                () => true,
+                () => false,
+            ),
+        ),
+    );
+    const missing = files.filter((_, i) => !exists[i]);
+    return missing.length ? `No such file: ${missing.join(', ')}. No tests were run.` : undefined;
+}
+
 let activeRuns = 0;
 let filteredRunActive = false;
 
@@ -172,8 +214,9 @@ let filteredRunActive = false;
  */
 async function triggerFilteredRun(input: RunTestsInput, stop: AbortSignal): Promise<TriggerResult> {
     const tags = input.tags ?? [];
-    if (input.testNames?.length && !input.filePath?.endsWith('.java')) {
-        return { error: 'testNames requires filePath to be the .java file with the tests.' };
+    const invalid = await checkInput(input);
+    if (invalid) {
+        return { error: invalid };
     }
     if (filteredRunActive || (tags.length && activeRuns)) {
         return { error: 'Another test run is still in progress and cannot be combined with a tag filter. Try again when it has finished.' };
@@ -185,16 +228,19 @@ async function triggerFilteredRun(input: RunTestsInput, stop: AbortSignal): Prom
     activeRuns++;
     filteredRunActive = tags.length > 0;
     try {
-        const target = input.filePath
-            ? vscode.Uri.file(resolveFilePath(input.filePath))
-            : input.scope === 'activeFile'
-              ? vscode.window.activeTextEditor?.document.uri
-              : undefined;
-        const undiscovered = javaTests ? await discoverNewTests(target?.fsPath, stop) : [];
-        const folder = target && vscode.workspace.getWorkspaceFolder(target);
+        const active = input.scope === 'activeFile' ? vscode.window.activeTextEditor?.document.uri : undefined;
+        const targets = input.filePaths
+            ? resolveFilePaths(input).map(f => vscode.Uri.file(f))
+            : input.filePath
+              ? [vscode.Uri.file(resolveFilePath(input.filePath))]
+              : active
+                ? [active]
+                : [];
+        const undiscovered = javaTests ? await discoverNewTests(targets.map(t => t.fsPath), stop) : [];
+        const folders = [...new Set(targets.flatMap(t => vscode.workspace.getWorkspaceFolder(t) ?? []))];
         const run = () => allowBuildErrors(() => triggerRun(input, stop));
         const errors = filesWithErrors();
-        const result = tags.length ? await withTagFilter(folder ? [folder] : (vscode.workspace.workspaceFolders ?? []), tags, run) : await run();
+        const result = tags.length ? await withTagFilter(folders.length ? folders : (vscode.workspace.workspaceFolders ?? []), tags, run) : await run();
         return 'error' in result ? result : { ...result, undiscovered, errors };
     } finally {
         activeRuns--;
@@ -207,12 +253,27 @@ async function triggerRun(input: RunTestsInput, stop: AbortSignal): Promise<Trig
     if (stop.aborted) {
         return { label: input.scope, results: [], usedRunAll: false };
     }
+    if (usesTool(input)) {
+        const files = input.filePaths ? resolveFilePaths(input) : [resolveFilePath(input.filePath!)];
+        const names = input.testNames?.length ? input.testNames : undefined;
+        const single = await runTestFiles(files, names, stop);
+        const label = () => (names && !('error' in single) ? `tests:${single.tests.join(', ')}` : `files:${files.join(', ')}`);
+        return 'error' in single ? single : { label: label(), results: [], usedRunAll: false, single };
+    }
+    if (input.filePaths) {
+        // Older versions of VS Code: one run per file.
+        const files = resolveFilePaths(input);
+        const results: unknown[] = [];
+        for (const file of files) {
+            if (stop.aborted) {
+                break;
+            }
+            results.push(await vscode.commands.executeCommand('testing.run.uri', vscode.Uri.file(file)));
+        }
+        return { label: `files:${files.join(', ')}`, results, usedRunAll: false };
+    }
     if (input.filePath) {
         const target = resolveFilePath(input.filePath);
-        if (input.testNames?.length) {
-            const single = await runSingleTests(target, input.testNames, stop);
-            return 'error' in single ? single : { label: `tests:${single.tests.join(', ')}`, results: [], usedRunAll: false, single };
-        }
         return { label: `path:${target}`, results: [await vscode.commands.executeCommand('testing.run.uri', vscode.Uri.file(target))], usedRunAll: false };
     }
     if (input.scope === 'activeFile') {
@@ -240,7 +301,7 @@ async function triggerRun(input: RunTestsInput, stop: AbortSignal): Promise<Trig
 /** Runs the tests. When the timeout expires or `signal` is aborted, the run is cancelled and the results so far are returned. */
 export async function runJavaTests(input: RunTestsInput, signal: AbortSignal): Promise<TestRunSummary> {
     const startMs = Date.now();
-    const scopeLabel = input.filePath ? `path:${input.filePath}` : input.scope;
+    const scopeLabel = input.filePaths ? `files:${input.filePaths.join(', ')}` : input.filePath ? `path:${input.filePath}` : input.scope;
     const timeout = AbortSignal.timeout(input.timeoutSeconds * 1000);
     const stop = AbortSignal.any([signal, timeout]);
 
@@ -252,7 +313,8 @@ export async function runJavaTests(input: RunTestsInput, signal: AbortSignal): P
     const stopStatus = signal.aborted ? 'cancelled' : 'timeout';
     const stopReason = signal.aborted ? 'The test run was cancelled.' : `The test run did not finish within ${input.timeoutSeconds}s and was cancelled.`;
 
-    if (stopped && !(await cancelRuns(running))) {
+    // `stop` already cancels a run by the tool. Cancelling all runs would stop those of the user too.
+    if (stopped && !(await (usesTool(input) ? endsInTime(running) : cancelRuns(running)))) {
         const summary = emptySummary(scopeLabel, startMs, input.tags);
         summary.status = stopStatus;
         summary.note = `${stopReason} It has not ended yet; check the Test Results view in VS Code.`;
@@ -282,11 +344,14 @@ export async function runJavaTests(input: RunTestsInput, signal: AbortSignal): P
         summary.notRun = summary.total - passed - failures.length;
         summary.failures = failures.map(f => ({ ...f, stackTrace: truncateStackTrace(f.stackTrace) }));
         limitFailures(summary);
+        if (summary.notRun) {
+            summary.note = 'Disabled tests, and those excluded by tags, are counted as notRun.';
+        }
     } else if (outcomes.length) {
         summarizeVsCodeOutcomes(outcomes, reports.cases, summary);
         if (summary.failures.some(f => !f.message)) {
             summary.note =
-                'VS Code returned no failure messages for this run. To get them, run the failing tests again with filePath and testNames.';
+                'VS Code returned no failure messages for this run. To get them, run the failing tests again with filePaths, or with filePath and testNames.';
         }
     } else if (reports.cases.length) {
         summarizeJUnitCases(reports.cases, summary);
@@ -321,18 +386,24 @@ export function registerTestRunnerTool(server: McpServer): void {
             title: 'Run Java tests',
             description:
                 "Runs Java tests through VS Code's Test Runner (Test Runner for Java) and returns a pass/fail summary with the failing tests and their locations. " +
-                'Failure messages and stack traces are included when running single tests with testNames, or when fresh JUnit XML reports (Maven Surefire / Gradle) are available.',
+                'To run several test classes, pass all of them in filePaths in one call instead of calling the tool repeatedly: they share one JVM. ' +
+                'Failure messages and stack traces are included when running with filePaths or testNames, or when fresh JUnit XML reports (Maven Surefire / Gradle) are available.',
             inputSchema: z.object({
                 scope: z.enum(['all', 'activeFile']).default('all').describe("'all' runs every test in the workspace; 'activeFile' runs the tests in the editor the user has open."),
                 filePath: z.string().optional().describe('Run only the tests in this file or folder (absolute, or relative to the workspace). Overrides scope.'),
+                filePaths: z
+                    .array(z.string().min(1))
+                    .min(1)
+                    .optional()
+                    .describe('Run the tests in these .java files together (absolute, or relative to the workspace). Use instead of filePath. timeoutSeconds applies to all of them together.'),
                 testNames: z
                     .array(z.string().min(1))
                     .optional()
-                    .describe("Run only these test methods, e.g. ['addsNumbers']. Requires filePath to be the .java file that contains them."),
+                    .describe("Run only these test methods, e.g. ['addsNumbers']. Requires filePath or filePaths to be the .java files that contain them; with several files, runs the methods with these names in any of them."),
                 tags: z
                     .array(z.string().regex(/^\s*!?\s*[^\s!]/, 'must be a tag name, optionally prefixed with !'))
                     .optional()
-                    .describe("Run only JUnit 5+ tests with at least one of these tags (@Tag). Prefix a tag with '!' to exclude it, e.g. ['fast', '!db']. Combines with scope and filePath."),
+                    .describe("Run only JUnit 5+ tests with at least one of these tags (@Tag). Prefix a tag with '!' to exclude it, e.g. ['fast', '!db']. Combines with scope, filePath and filePaths."),
                 timeoutSeconds: z.number().int().min(1).max(3600).default(120).describe('The run is cancelled after this time and the results so far are returned.'),
                 reportGlob: z.string().default(DEFAULT_REPORT_GLOB).describe('Glob for JUnit XML reports to read failure details from.'),
             }),

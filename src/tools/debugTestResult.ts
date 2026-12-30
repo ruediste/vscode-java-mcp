@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { truncateStackTrace } from './junitXml';
-import { runSingleTests } from './singleTests';
+import { runTestFiles } from './singleTests';
 import { extractOutcomes, type VsCodeTestOutcome } from './testResults';
 
 /**
@@ -93,7 +93,7 @@ export async function debuggedTestResult(run: DebuggedTests, exceptionSeen: stri
     // Parameters and repetitions can't be run alone.
     const methods = [...new Set(failed.map(f => /#([^(#]+)/.exec(f)?.[1]).filter(m => m !== undefined))].slice(0, MAX_RERUN);
     const again = methods.length
-        ? await runSingleTests(run.file, methods, AbortSignal.timeout(RERUN_TIMEOUT_MS)).catch(err => ({ error: err instanceof Error ? err.message : String(err) }))
+        ? await runTestFiles([run.file], methods, AbortSignal.timeout(RERUN_TIMEOUT_MS)).catch(err => ({ error: err instanceof Error ? err.message : String(err) }))
         : { error: '' };
     if ('error' in again || !again.failures.length) {
         const reason = 'error' in again ? 'Use run_java_tests with testNames to see why.' : 'It passed when it was run again without the debugger.';

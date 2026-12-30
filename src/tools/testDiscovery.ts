@@ -1,3 +1,4 @@
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { buildChanges } from './javaBuild';
@@ -11,6 +12,8 @@ const changedFiles = new Set<string>();
 
 const POLL_MS = 200;
 const TIMEOUT_MS = 10_000;
+const UPDATE_TIMEOUT_MS = 6000;
+const REPORT_AFTER_MS = 1000;
 /** With more changed files, refresh without checking each of them. */
 const MAX_CHECKED_FILES = 100;
 
@@ -55,17 +58,73 @@ export async function testPathsInFile(file: string): Promise<string[][]> {
     }
 }
 
-/** Whether the file contains tests according to the language server. Undefined if the server does not know the file (yet). */
-export async function containsTests(file: string): Promise<boolean | undefined> {
+interface ServerTest {
+    id: string;
+    children?: ServerTest[];
+}
+
+/** The test classes in the file according to the language server. Undefined if the server does not know the file (yet). */
+async function testsOnServer(file: string): Promise<ServerTest[] | undefined> {
     try {
-        const types = await vscode.commands.executeCommand<unknown[] | undefined>(
+        const types = await vscode.commands.executeCommand<ServerTest[] | undefined>(
             'java.execute.workspaceCommand',
             'vscode.java.test.findTestTypesAndMethods',
             vscode.Uri.file(file).toString(),
         );
-        return !!types?.length;
+        return types ?? [];
     } catch {
         return undefined;
+    }
+}
+
+/** Whether the file contains tests according to the language server. Undefined if the server does not know the file (yet). */
+export async function containsTests(file: string): Promise<boolean | undefined> {
+    const types = await testsOnServer(file);
+    return types && types.length > 0;
+}
+
+/** The ids of the test classes and methods in the file. Unlike `testPathsInFile`, this is right immediately after a change. */
+export async function currentTestIds(file: string, stop: AbortSignal): Promise<string[]> {
+    const withChildren = (t: ServerTest): string[] => [t.id, ...(t.children ?? []).flatMap(withChildren)];
+    const ids = (await testsOnServer(file))?.flatMap(withChildren);
+    if (ids?.length) {
+        return ids;
+    }
+    // Either there are no tests (anymore), or the server does not report them. If VS Code still knows some, give it time to notice.
+    const deadline = Date.now() + UPDATE_TIMEOUT_MS / 2;
+    for (;;) {
+        const known = (await testPathsInFile(file)).map(p => p[p.length - 1]);
+        if (!known.length || !ids || stop.aborted || Date.now() > deadline) {
+            return known;
+        }
+        await sleep(POLL_MS);
+    }
+}
+
+/**
+ * Waits until VS Code knows the tests with these ids in the file. Returns false if it does not in time.
+ *
+ * Test Runner for Java updates the tests of a changed file with a delay, and if several files change at once, only those
+ * of the last one. Refreshing the tests does not help, because VS Code does not ask again for the methods of a class it
+ * knows. Setting the file's modification time to its current value makes the file watcher report the file once more.
+ */
+export async function waitForTests(file: string, ids: string[], stop: AbortSignal): Promise<boolean> {
+    const deadline = Date.now() + UPDATE_TIMEOUT_MS;
+    let reportAt = Date.now() + REPORT_AFTER_MS;
+    for (;;) {
+        const known = (await testPathsInFile(file)).map(p => p[p.length - 1]);
+        if (ids.every(id => known.includes(id))) {
+            return true;
+        }
+        if (stop.aborted || Date.now() > deadline) {
+            return false;
+        }
+        if (Date.now() > reportAt) {
+            reportAt = Date.now() + UPDATE_TIMEOUT_MS / 2;
+            const { atime, mtime } = await fs.stat(file);
+            await fs.utimes(file, atime, mtime);
+        }
+        await sleep(POLL_MS);
     }
 }
 
@@ -75,19 +134,18 @@ function isInside(file: string, target: string): boolean {
 }
 
 /**
- * Makes sure that VS Code knows the tests in `target` (a file or folder; undefined for the whole workspace).
+ * Makes sure that VS Code knows the tests in `targets` (files or folders; empty for the whole workspace).
  * Returns the changed files whose tests could not be found in time.
  */
-export async function discoverNewTests(target: string | undefined, stop: AbortSignal): Promise<string[]> {
-    if (target?.endsWith('.java')) {
-        changedFiles.add(target);
-    }
+export async function discoverNewTests(targets: string[], stop: AbortSignal): Promise<string[]> {
+    const files = targets.filter(t => t.endsWith('.java'));
+    files.forEach(f => changedFiles.add(f));
     // A run started before a new test class is compiled finds no tests. Errors in other files matter too, see allowBuildErrors.
-    await buildChanges(target?.endsWith('.java') ? [target] : [], stop, true);
+    await buildChanges(files, stop, true);
     const deadline = Date.now() + TIMEOUT_MS;
     const expired = () => stop.aborted || Date.now() > deadline;
 
-    const candidates = [...changedFiles].filter(f => !target || isInside(f, target));
+    const candidates = [...changedFiles].filter(f => !targets.length || targets.some(t => isInside(f, t)));
     const checked = candidates.slice(0, MAX_CHECKED_FILES);
     let missing: string[] = [];
     for (const file of checked) {

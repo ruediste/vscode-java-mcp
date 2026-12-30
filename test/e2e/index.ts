@@ -76,6 +76,58 @@ export async function run(): Promise<void> {
         console.log('run_java_tests all with new files:', JSON.stringify(all));
         assert.strictEqual(all.passed, 5);
         assert.strictEqual(all.failed, 1);
+
+        // Several files in one run and one JVM, with details of a failure in each of them.
+        const pid = path.join(project, 'target', 'pids');
+        const body = `java.nio.file.Files.writeString(java.nio.file.Path.of(${JSON.stringify(pid)}), ProcessHandle.current().pid() + "\\n", java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);`;
+        for (const file of [created[1], created[2]]) {
+            await fs.writeFile(
+                file,
+                `package com.example${file.includes('sub') ? '.sub' : ''};
+import org.junit.jupiter.api.*;
+class ${path.basename(file, '.java')} {
+    @Test @Tag("few") void a() throws Exception { ${body} }
+    @Test void fails() { Assertions.fail("from ${path.basename(file)}"); }
+    @Test @Disabled void off() {}
+}
+`,
+            );
+        }
+        await fs.mkdir(path.dirname(pid), { recursive: true });
+        await fs.rm(pid, { force: true });
+        const filePaths = [created[1], path.relative(project, created[2]), created[1]];
+        const several = await callTool('run_java_tests', { filePaths });
+        console.log('run_java_tests filePaths:', JSON.stringify(several));
+        assert.deepStrictEqual([several.total, several.passed, several.failed, several.notRun], [6, 2, 2, 2]);
+        assert.deepStrictEqual(several.failures.map((f: any) => [f.file, f.line]).sort(), [[created[1], 5], [created[2], 5]]);
+        for (const f of several.failures) {
+            assert.match(f.message, new RegExp(`from ${path.basename(f.file)}`));
+        }
+        const pids = (await fs.readFile(pid, 'utf8')).trim().split('\n');
+        assert.deepStrictEqual([pids.length, new Set(pids).size], [2, 1], 'the files did not share a JVM');
+
+        const named = await callTool('run_java_tests', { filePaths, testNames: ['a'] });
+        assert.deepStrictEqual([named.total, named.passed], [2, 2], JSON.stringify(named));
+        const tagged = await callTool('run_java_tests', { filePaths, tags: ['few'] });
+        assert.deepStrictEqual([tagged.passed, tagged.failed, tagged.notRun], [2, 0, 4], JSON.stringify(tagged));
+        assert.strictEqual(await readSettings(), settingsBefore);
+
+        // Test methods added just before the call, in several files at once. Test Runner for Java misses some of them.
+        for (const name of ['added1', 'added2', 'added3']) {
+            for (const file of [created[1], created[2]]) {
+                await fs.writeFile(file, newTest(file, ['a', name]));
+            }
+            const { mtimeMs } = await fs.stat(created[1]);
+            const added = await callTool('run_java_tests', { filePaths, testNames: [name] });
+            console.log('run_java_tests added methods:', JSON.stringify(added));
+            assert.deepStrictEqual([added.total, added.passed], [2, 2]);
+            assert.ok(Math.abs((await fs.stat(created[1])).mtimeMs - mtimeMs) < 1);
+        }
+
+        await fs.writeFile(created[0], 'package com.example;\nclass New1Test {}\n');
+        const none = await callTool('run_java_tests', { filePaths: [created[0], created[1]] });
+        assert.match(none.note, /found no tests in \S*New1Test\.java\. /, JSON.stringify(none));
+        await fs.rm(pid, { force: true });
     } finally {
         await Promise.all(created.map(f => fs.rm(f, { force: true })));
         await fs.rmdir(path.join(testDir, 'sub')).catch(() => undefined);
@@ -114,6 +166,13 @@ class HangTest {
         assert.strictEqual(timedOut.status, 'timeout');
         await assertStopped();
         assert.strictEqual(await readSettings(), settingsBefore);
+
+        await fs.rm(heartbeat);
+        const severalTimedOut = await callTool('run_java_tests', { filePaths: [demoTest, hangTest], timeoutSeconds: 10 });
+        console.log('run_java_tests filePaths timeout:', JSON.stringify(severalTimedOut));
+        assert.strictEqual(severalTimedOut.status, 'timeout');
+        assert.ok(await beat(), 'the hanging test did not start');
+        await assertStopped();
 
         await fs.rm(heartbeat);
         const info = (await getApi()).getServerInfo();

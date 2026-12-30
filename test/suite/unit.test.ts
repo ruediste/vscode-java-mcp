@@ -116,7 +116,7 @@ suite('single tests', () => {
         const text =
             '<summary passed=1 failed=1 />\n<testFailure name="demo@com.example.FooTest#adds()" path="demo">\n<message>\n' +
             'org.opentest4j.AssertionFailedError:&nbsp;a&nbsp;&lt;b&gt;<br/>&nbsp;at&nbsp;com.example.FooTest.adds([FooTest.java:5](command:_java.test.openStackTrace?%5B%22at%20FooTest.adds(FooTest.java%3A5)%22%5D))<br/>&nbsp;at&nbsp;x.Y.z(Y.java:1)\n</message>\n</testFailure>\n';
-        assert.deepStrictEqual(parseToolOutput(text, '/p/FooTest.java'), {
+        assert.deepStrictEqual(parseToolOutput(text, id => (id === 'demo@com.example.FooTest#adds()' ? '/p/FooTest.java' : undefined)), {
             passed: 1,
             failures: [
                 {
@@ -129,7 +129,7 @@ suite('single tests', () => {
                 },
             ],
         });
-        assert.strictEqual(parseToolOutput('No discovered VS Code tests', '/p/FooTest.java'), undefined);
+        assert.strictEqual(parseToolOutput('No discovered VS Code tests', () => '/p/FooTest.java'), undefined);
     });
 });
 

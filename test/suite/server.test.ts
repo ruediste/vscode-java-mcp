@@ -73,6 +73,22 @@ suite('MCP HTTP server', () => {
         assert.match(summary.note, /requires the Test Runner for Java/);
     });
 
+    test('checks filePaths before running tests', async () => {
+        const info = (await getApi()).getServerInfo();
+        const hello = 'src/main/java/com/example/Hello.java';
+        const cases: [Record<string, unknown>, RegExp][] = [
+            [{ filePaths: [hello], filePath: hello }, /either filePath or filePaths/],
+            [{ filePaths: [hello, 'src'] }, /must be \.java files: \S*src\. /],
+            [{ filePaths: [hello, 'NoSuchTest.java'] }, /No such file: \S*NoSuchTest\.java\. /],
+        ];
+        for (const [args, note] of cases) {
+            const { body } = await mcpRequest(info.url!, info.token, 'tools/call', { name: 'run_java_tests', arguments: args });
+            const summary = JSON.parse(body.result.content[0].text);
+            assert.strictEqual(summary.status, 'noTests');
+            assert.match(summary.note, note);
+        }
+    });
+
     test('stops and frees the port', async () => {
         const api = await getApi();
         const port = api.getServerInfo().port!;
