@@ -220,6 +220,8 @@ Changes that an agent writes to disk bypass VS Code's format on save. `format_ja
 
 If other extensions can format Java files as well, such as clang-format, set `editor.defaultFormatter` to `redhat.java` for Java and enable `editor.formatOnSave`. VS Code does not let extensions choose the formatter, so without format on save, any of them could be used.
 
+If organizing imports on save finds a class name in several packages, the Java extension asks which one to import. The tool closes this question, as nobody may be there to answer it, and leaves the import out. The result tells the agent to add it.
+
 The agent is told about the tool and decides when to call it. To have files formatted every time, add an instruction to your project's `CLAUDE.md` or `AGENTS.md`, for example: "After editing Java files, run `format_java_files` on them."
 
 ## Cancelling a test run

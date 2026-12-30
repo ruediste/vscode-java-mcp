@@ -3,7 +3,8 @@ import * as vscode from 'vscode';
 import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { organizeImportsEdits } from './codeActions';
-import { openCurrent, revertDocument, withDocuments } from './documents';
+import { trackCall } from './calls';
+import { dismissQuestions, inTime, openCurrent, revertDocument, withDocuments } from './documents';
 import { waitForChanges } from './javaBuild';
 import { JAVA_EXTENSION, javaServerReady } from './javaExtension';
 import { resolveFilePath } from './paths';
@@ -15,6 +16,12 @@ export interface FormatResult {
 }
 
 const SERVER_TIMEOUT_MS = 60_000;
+const EDITS_TIMEOUT_MS = 60_000;
+const SAVE_TIMEOUT_MS = 30_000;
+const REVERT_TIMEOUT_MS = 5000;
+
+const ASKED_NOTE =
+    'Organizing the imports asked which class to import, because a name exists in several packages. The question was dismissed and the import left out. Check the diagnostics and add it yourself.';
 
 /** Guesses the indentation from the file, as VS Code does when it opens an editor. */
 export function detectIndentation(text: string, defaults: vscode.FormattingOptions): vscode.FormattingOptions {
@@ -64,16 +71,14 @@ function formatsOnSave(doc: vscode.TextDocument): boolean {
 }
 
 /**
- * The edits making VS Code format the document, when they are applied and the document is saved.
+ * The edits of the formatter. There are none if VS Code formats the document when it is saved.
  *
  * With several formatters for Java, vscode.executeFormatDocumentProvider uses any of them and ignores
- * editor.defaultFormatter. Formatting on save respects it. Therefore, if it is enabled, the document only gets
- * modified without changing its content, as VS Code does not save it otherwise.
+ * editor.defaultFormatter. Formatting on save respects it, and is therefore used if it is enabled.
  */
 async function formattingEdits(doc: vscode.TextDocument): Promise<vscode.TextEdit[]> {
     if (formatsOnSave(doc)) {
-        const first = new vscode.Range(doc.positionAt(0), doc.positionAt(1));
-        return first.isEmpty ? [] : [vscode.TextEdit.replace(first, doc.getText(first))];
+        return [];
     }
     const edits = await vscode.commands.executeCommand<vscode.TextEdit[] | undefined>(
         'vscode.executeFormatDocumentProvider',
@@ -98,30 +103,46 @@ async function applyEdits(doc: vscode.TextDocument, edits: vscode.TextEdit[]): P
     }
 }
 
-/** Returns whether the file has changed. */
-async function formatDocument(uri: vscode.Uri, organizeImports: boolean): Promise<boolean> {
+/**
+ * Marks the document as modified without changing its content, as VS Code does not save it otherwise. This takes two
+ * edits: VS Code ignores one that replaces a text by itself, if the document is open in an editor.
+ */
+async function markModified(doc: vscode.TextDocument): Promise<void> {
+    const start = new vscode.Position(0, 0);
+    await applyEdits(doc, [vscode.TextEdit.insert(start, ' ')]);
+    await applyEdits(doc, [vscode.TextEdit.delete(new vscode.Range(start, start.translate(0, 1)))]);
+}
+
+async function editAndSave(doc: vscode.TextDocument, organizeImports: boolean): Promise<void> {
+    for (const getEdits of organizeImports ? [organizeImportsEdits, formattingEdits] : [formattingEdits]) {
+        const version = doc.version;
+        const edits = await inTime(getEdits(doc), EDITS_TIMEOUT_MS, 'The Java language server did not respond.');
+        if (doc.version !== version) {
+            throw new Error('The file changed while it was being formatted. Try again.');
+        }
+        if (edits.length) {
+            await applyEdits(doc, edits);
+        }
+    }
+    if (!doc.isDirty && formatsOnSave(doc) && doc.getText()) {
+        await markModified(doc);
+    }
+    // Saving also runs the user's save actions, such as organizing imports.
+    if (doc.isDirty && !(await inTime(doc.save(), SAVE_TIMEOUT_MS, 'VS Code did not finish saving the file. A save action may be waiting for an answer of the user.'))) {
+        throw new Error('VS Code could not save the formatted file.');
+    }
+}
+
+async function formatDocument(uri: vscode.Uri, organizeImports: boolean): Promise<{ changed: boolean; asked: boolean }> {
     const doc = await openCurrent(uri);
     const before = doc.getText();
     try {
-        for (const getEdits of organizeImports ? [organizeImportsEdits, formattingEdits] : [formattingEdits]) {
-            const version = doc.version;
-            const edits = await getEdits(doc);
-            if (doc.version !== version) {
-                throw new Error('The file changed while it was being formatted. Try again.');
-            }
-            if (edits.length) {
-                await applyEdits(doc, edits);
-            }
-        }
-        // Saving also runs the user's save actions, such as organizing imports.
-        if (doc.isDirty && !(await doc.save())) {
-            throw new Error('VS Code could not save the formatted file.');
-        }
-        return doc.getText() !== before;
+        const { asked } = await dismissQuestions(doc, () => editAndSave(doc, organizeImports));
+        return { changed: doc.getText() !== before, asked };
     } catch (err) {
         // The document had no unsaved changes before, so only the ones made here are discarded.
         if (doc.isDirty) {
-            await revertDocument(doc);
+            await inTime(revertDocument(doc), REVERT_TIMEOUT_MS, '').catch(() => undefined);
         }
         throw err;
     }
@@ -137,14 +158,27 @@ async function formatFile(file: string, organizeImports: boolean): Promise<Forma
         if (vscode.extensions.getExtension(JAVA_EXTENSION) && !(await javaServerReady(SERVER_TIMEOUT_MS))) {
             throw new Error('The Java language server is still starting. Try again later.');
         }
-        if (await formatDocument(uri, organizeImports)) {
-            return { file, status: 'formatted' };
+        const { changed, asked } = await formatDocument(uri, organizeImports);
+        if (changed || asked) {
+            return { file, status: changed ? 'formatted' : 'unchanged', ...(asked && { message: ASKED_NOTE }) };
         }
         checkFormatterAvailable(uri);
         return { file, status: 'unchanged' };
     } catch (err) {
         return { file, status: 'error', message: err instanceof Error ? err.message : String(err) };
     }
+}
+
+/** Stops before the next file when `stop` is aborted, so that no files change after the agent has given up. */
+async function formatFiles(filePaths: string[], organizeImports: boolean, stop: AbortSignal): Promise<FormatResult[]> {
+    const files: FormatResult[] = [];
+    const resolved = filePaths.map(resolveFilePath);
+    // VS Code refuses to save files that it doesn't know to have changed on disk.
+    await waitForChanges(resolved.filter(f => fs.existsSync(f)));
+    for (const file of resolved) {
+        files.push(await withDocuments(async () => (stop.aborted ? { file, status: 'error', message: 'Cancelled.' } : formatFile(file, organizeImports))));
+    }
+    return files;
 }
 
 export function registerFormatTool(server: McpServer): void {
@@ -164,14 +198,8 @@ export function registerFormatTool(server: McpServer): void {
             }),
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         },
-        async ({ filePaths, organizeImports }) => {
-            const files: FormatResult[] = [];
-            const resolved = filePaths.map(resolveFilePath);
-            // VS Code refuses to save files that it doesn't know to have changed on disk.
-            await waitForChanges(resolved.filter(f => fs.existsSync(f)));
-            for (const file of resolved) {
-                files.push(await withDocuments(() => formatFile(file, organizeImports)));
-            }
+        async ({ filePaths, organizeImports }, ctx) => {
+            const files = await trackCall(ctx.mcpReq.id, cancelled => formatFiles(filePaths, organizeImports, AbortSignal.any([ctx.mcpReq.signal, cancelled])));
             return {
                 content: [{ type: 'text', text: JSON.stringify({ files }, null, 2) }],
                 structuredContent: { files },

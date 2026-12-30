@@ -5,6 +5,7 @@ import { getApi, mcpRequest } from '../suite/helpers';
 import { callTool } from './callTool';
 import { checkDeleteAndSearch } from './cleanup';
 import { checkDebugger } from './debugger';
+import { checkFormatting } from './formatting';
 import { checkRefactoring } from './refactoring';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -264,7 +265,8 @@ class HangTest {
         await fs.rm(user, { force: true });
     }
 
-    // 7. Refactoring, code actions and navigation.
+    // 7. Formatting with save actions, refactoring, code actions and navigation.
+    await checkFormatting(project);
     await checkRefactoring(project);
     await checkDeleteAndSearch(project);
     await checkDebugger(project);

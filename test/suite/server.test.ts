@@ -64,6 +64,29 @@ suite('MCP HTTP server', () => {
         ]);
     });
 
+    test('streams the responses of tools', async () => {
+        const info = (await getApi()).getServerInfo();
+        // A stream starts within 15 seconds, with a comment that keeps it alive. A JSON response only starts when the tool has
+        // finished, and Claude Code gives up after 60 seconds. This is a request of the protocol version that it uses.
+        const meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' }, 'io.modelcontextprotocol/clientCapabilities': {} };
+        const res = await fetch(info.url!, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json, text/event-stream',
+                Authorization: `Bearer ${info.token}`,
+                'MCP-Protocol-Version': '2026-07-28',
+                'Mcp-Method': 'tools/call',
+                'Mcp-Name': 'get_java_diagnostics',
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_java_diagnostics', arguments: {}, _meta: meta } }),
+        });
+        const text = await res.text();
+        assert.strictEqual(res.status, 200, text);
+        assert.match(res.headers.get('content-type')!, /text\/event-stream/);
+        assert.match(text, /totalErrors/);
+    });
+
     test('refuses a tag filter when Test Runner for Java is missing', async () => {
         const info = (await getApi()).getServerInfo();
         const { body } = await mcpRequest(info.url!, info.token, 'tools/call', { name: 'run_java_tests', arguments: { tags: ['fast'] } });

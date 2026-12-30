@@ -82,6 +82,8 @@ export class JavaMcpHttpServer {
         const log = this.options.log ?? (() => undefined);
         const mcpHandler = createMcpHandler(() => createJavaMcpServer(), {
             legacy: 'stateless',
+            // Claude Code gives up if a response has not started after 60 seconds, so it must not wait for the tool to finish.
+            responseMode: 'sse',
             onerror: err => log(`MCP error: ${err.message}`),
             logger: {
                 debug: () => undefined,

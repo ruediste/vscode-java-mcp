@@ -37,8 +37,9 @@ async function hide(doc: vscode.TextDocument): Promise<void> {
 }
 
 async function unhide(doc: vscode.TextDocument): Promise<vscode.TextDocument> {
-    const wasHidden = hidden.delete(doc.uri.toString());
-    return wasHidden && doc.languageId === HIDDEN_LANGUAGE ? vscode.languages.setTextDocumentLanguage(doc, 'java') : doc;
+    hidden.delete(doc.uri.toString());
+    // Checks the language only: when the user opens the document at the same time, it is being restored already.
+    return doc.uri.path.endsWith('.java') && doc.languageId === HIDDEN_LANGUAGE ? vscode.languages.setTextDocumentLanguage(doc, 'java') : doc;
 }
 
 /** Restores documents when the user opens them. */
@@ -84,6 +85,67 @@ export async function revertDocument(doc: vscode.TextDocument): Promise<void> {
     }
     if (active && active.document !== doc && !active.document.isClosed) {
         await vscode.window.showTextDocument(active.document, active.viewColumn);
+    }
+}
+
+const DISMISS_INTERVAL_MS = 250;
+/** Without a sign of a question, it is dismissed after this time. */
+const SLOW_MS = 5000;
+
+/** Fails if the promise is not settled in time. */
+export async function inTime<T>(promise: Thenable<T>, timeoutMs: number, message: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        return await Promise.race([promise, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(message)), timeoutMs)))]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * Runs something that organizes the imports of the document. Returns whether it asked a question, which gets dismissed.
+ *
+ * If the name of a missing import exists in several packages, the Java extension lets the user choose. It shows the
+ * document and a list, and does not continue before the list is closed. The import is then left out.
+ */
+export async function dismissQuestions<T>(doc: vscode.TextDocument, run: () => Promise<T>): Promise<{ result: T; asked: boolean }> {
+    const wasOpen = hasTab(doc.uri);
+    // The question is shown in the first column.
+    const covered = vscode.window.visibleTextEditors.find(e => e.viewColumn === vscode.ViewColumn.One && e.document !== doc);
+    let asked = false;
+    let lastDismissed = Date.now();
+    const subscriptions = [
+        vscode.window.onDidChangeVisibleTextEditors(editors => {
+            asked ||= !wasOpen && editors.some(e => e.document === doc);
+        }),
+        vscode.window.onDidChangeTextEditorSelection(e => {
+            asked ||= e.textEditor.document === doc && e.kind === vscode.TextEditorSelectionChangeKind.Command;
+        }),
+    ];
+    const timer = setInterval(() => {
+        if (asked || Date.now() - lastDismissed >= SLOW_MS) {
+            lastDismissed = Date.now();
+            void vscode.commands.executeCommand('workbench.action.closeQuickOpen');
+        }
+    }, DISMISS_INTERVAL_MS);
+    try {
+        const result = await run();
+        return { result, asked };
+    } finally {
+        clearInterval(timer);
+        subscriptions.forEach(s => s.dispose());
+        if (asked && !wasOpen && !doc.isDirty) {
+            await hideTab(doc, covered);
+        }
+    }
+}
+
+/** Closes the tab of a document and shows the editor again that it has replaced. */
+async function hideTab(doc: vscode.TextDocument, covered: vscode.TextEditor | undefined): Promise<void> {
+    const tabs = vscode.window.tabGroups.all.flatMap(g => g.tabs).filter(t => t.input instanceof vscode.TabInputText && t.input.uri.toString() === doc.uri.toString());
+    await vscode.window.tabGroups.close(tabs, true);
+    if (covered && !covered.document.isClosed && !vscode.window.visibleTextEditors.some(e => e.document === covered.document)) {
+        await vscode.window.showTextDocument(covered.document, { viewColumn: vscode.ViewColumn.One, preserveFocus: true, selection: covered.selection });
     }
 }
 
