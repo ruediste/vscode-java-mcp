@@ -21,6 +21,7 @@ npm run compile
 | `src/agents.ts` | Configuration to copy for the agents that are connected by hand |
 | `src/claudeConfig.ts` | Finding the `claude` CLI and running `claude mcp add` |
 | `src/tools/diagnostics.ts`, `javaBuild.ts` | `get_java_diagnostics`, building before returning the diagnostics |
+| `src/tools/projects.ts` | `reload_java_projects`, finding projects that are not imported |
 | `src/tools/format.ts` | `format_java_files` |
 | `src/tools/newFolders.ts` | Watching new nested folders, which VS Code misses on Linux |
 | `src/tools/refactorTools.ts`, `moveFiles.ts` | `rename_java_symbol`, `move_java_files` |
@@ -95,7 +96,7 @@ npm run e2e -- <java-project> <extensions-dir>
 - `<java-project>`: a Maven or Gradle project with exactly two JUnit 5+ tests: a passing one tagged `@Tag("fast")` and a failing one tagged `@Tag("slow")`.
 - `<extensions-dir>`: a folder with **copies** of `redhat.java`, `vscjava.vscode-java-test` and `vscjava.vscode-java-debug`, for example copied from `~/.vscode/extensions`.
 
-It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, only the passing test when filtering by tag, newly created test classes to be found, several files to run in one JVM, a temporary file to be formatted, a temporary hanging test (`HangTest.java`) to be stopped on timeout and on cancellation, and correct errors from `get_java_diagnostics` right after files are created, fixed and deleted, also in new nested folders. Finally, it checks formatting with save actions that ask a question (`formatting.ts`), the refactoring, code action and navigation tools (`test/e2e/refactoring.ts`), deleting and searching (`cleanup.ts`), and the debugger (`debugger.ts`) with temporary classes in the packages `fmt`, `refac`, `del` and `dbg`. The debugger check needs a `java` command and a Maven project, and replaces `.vscode/launch.json` for its duration. It doesn't run in CI.
+It waits up to 5 minutes for the project to import. Then it expects `passed: 1, failed: 1` from `run_java_tests`, only the passing test when filtering by tag, newly created test classes to be found, several files to run in one JVM, a temporary file to be formatted, a temporary hanging test (`HangTest.java`) to be stopped on timeout and on cancellation, and correct errors from `get_java_diagnostics` right after files are created, fixed and deleted, also in new nested folders. Finally, it checks turning the project into one with modules and back (`projects.ts`, which changes the `pom.xml` for its duration), formatting with save actions that ask a question (`formatting.ts`), the refactoring, code action and navigation tools (`test/e2e/refactoring.ts`), deleting and searching (`cleanup.ts`), and the debugger (`debugger.ts`) with temporary classes in the packages `fmt`, `refac`, `del` and `dbg`. The debugger check needs a `java` command and a Maven project, and replaces `.vscode/launch.json` for its duration. It doesn't run in CI.
 
 The end-to-end check runs VS Code in test mode, which suppresses some dialogs. For example, `vscode.workspace.applyEdit` asks the user for confirmation when a Java file is renamed, but not in tests. Don't use it for such changes: it would block the agent.
 

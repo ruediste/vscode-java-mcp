@@ -8,6 +8,7 @@ A VS Code extension that gives AI coding agents access to VS Code's live Java to
 | --- | --- |
 | `get_java_diagnostics` | Returns the compiler errors and warnings that the Java language server (JDT LS, from **Extension Pack for Java**) shows in the Problems panel, [including changes made a moment ago](#diagnostics-after-a-change). Faster than a CLI build. Positions are 1-based. |
 | `run_java_tests` | Runs tests through VS Code's Test Runner (**Test Runner for Java**) and returns a pass/fail summary with each failing test's file and line. Can be limited to a file or folder, to [several files](#running-several-files), to [single test methods](#running-single-tests) and to [JUnit tags](#filtering-tests-by-tag). |
+| `reload_java_projects` | [Imports new modules](#changing-the-project-structure) and reloads changed build files. Can also restart the Java language server. |
 | `format_java_files` | [Formats Java files](#formatting) with the Java extension and your formatter settings, and saves them. Can also organize the imports. |
 | `rename_java_symbol` | [Renames](#refactoring) a class, method, field, parameter or local variable everywhere in the workspace, including overriding methods and the file of a class. |
 | `move_java_files` | [Moves classes](#refactoring) to another package and updates the imports and qualified names. |
@@ -115,9 +116,18 @@ On Linux, VS Code misses changes in nested folders that are created at once, as 
 If the result may be incomplete, the `note` field says so. This is the case if:
 
 - the build takes longer than `timeoutSeconds` (default 60).
-- the Java language server has started less than half a minute ago.
+- the Java language server has started or reloaded its projects less than half a minute ago.
 - a changed file is not in the workspace that is open in VS Code, for example in another Git worktree. Such files are not compiled.
 - VS Code doesn't report changes of a file, for example because of `files.watcherExclude`.
+- a file belongs to a Maven or Gradle project that the Java language server has not imported. The agent is told to call `reload_java_projects`.
+
+## Changing the project structure
+
+The Java language server doesn't notice new modules while it is running, for example after a Maven project was split into several modules. Their files are then not compiled, and show no errors. The command **Java: Reload Projects** doesn't help either.
+
+`reload_java_projects` imports the new modules, reloads the build files of the others, and builds. It returns the imported projects, which ones are new or gone, and the folders with a build file that could not be imported. With `restart`, it restarts the language server first, for the case that it hangs or keeps returning wrong results.
+
+To do the same by hand, run **Java: Import Java Projects into Workspace** or **Java: Restart Java Language Server** from the command palette.
 
 ## Running several files
 

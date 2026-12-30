@@ -111,6 +111,15 @@ export function initJavaBuild(): vscode.Disposable {
     return vscode.Disposable.from(watcher, deletions, newFolders);
 }
 
+/** Build files that were created or changed since the extension has started. */
+export const changedBuildFiles = () => [...changes].filter(([file, c]) => !c.deleted && !file.endsWith('.java') && BUILD_FILES.test(file)).map(([file]) => file);
+
+/** Call it when the language server has imported projects. It then watches the files anew, and can miss changes as after its start. */
+export function projectsReloaded(): void {
+    readyAt = Date.now();
+    dirty = true;
+}
+
 const isStarting = () => readyAt === undefined || Date.now() - readyAt < STARTUP_MS;
 
 /** Makes VS Code report the file as changed, to all extensions and the language server. The timestamps stay the same. */
@@ -294,7 +303,7 @@ export function describeProblems(files: string[]): string | undefined {
         notes.push(`VS Code does not report changes of these files, so their diagnostics may be outdated: ${unnoticed.join(', ')}. The setting files.watcherExclude may exclude them.`);
     }
     if (isStarting()) {
-        notes.push('The Java language server has started a moment ago, so the diagnostics may still be incomplete. Ask again in half a minute to be sure.');
+        notes.push('The Java language server has started or reloaded its projects a moment ago, so the diagnostics may still be incomplete. Ask again in half a minute to be sure.');
     }
     return notes.join(' ') || undefined;
 }

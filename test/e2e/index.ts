@@ -6,6 +6,7 @@ import { callTool } from './callTool';
 import { checkDeleteAndSearch } from './cleanup';
 import { checkDebugger } from './debugger';
 import { checkFormatting } from './formatting';
+import { checkProjects } from './projects';
 import { checkRefactoring } from './refactoring';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -266,6 +267,7 @@ class HangTest {
     }
 
     // 7. Formatting with save actions, refactoring, code actions and navigation.
+    await checkProjects(project);
     await checkFormatting(project);
     await checkRefactoring(project);
     await checkDeleteAndSearch(project);

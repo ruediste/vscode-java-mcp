@@ -11,7 +11,7 @@ import * as vscode from 'vscode';
 const IGNORED = new Set(['node_modules', 'target', 'build', 'bin', 'out', 'dist']);
 const MAX_WATCHED = 1000;
 
-const isIgnored = (file: string) => file.split(path.sep).some(name => IGNORED.has(name) || name.startsWith('.'));
+export const isIgnored = (file: string) => file.split(path.sep).some(name => IGNORED.has(name) || name.startsWith('.'));
 
 /**
  * `onChange` gets the files that are created, changed or deleted in new nested folders. `notify` makes the Java

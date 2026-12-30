@@ -10,6 +10,7 @@ import { registerDeleteTool } from './tools/deleteSymbol';
 import { registerDiagnosticsTool } from './tools/diagnostics';
 import { registerFormatTool } from './tools/format';
 import { registerNavigationTools } from './tools/navigation';
+import { registerProjectsTool } from './tools/projects';
 import { registerRefactorTools } from './tools/refactorTools';
 import { registerTestRunnerTool } from './tools/testRunner';
 
@@ -33,6 +34,7 @@ export function createJavaMcpServer(): McpServer {
                 'Use get_java_diagnostics to check for compile errors after editing Java files (faster than a CLI build; pass the edited files in changedFiles), ' +
                 'run_java_tests to run JUnit tests through VS Code (pass several test classes in filePaths in one call), ' +
                 "and format_java_files to format the Java files you edited with the user's formatter settings. " +
+                'Call reload_java_projects after adding, moving or renaming modules, which the language server does not notice by itself. ' +
                 'Prefer rename_java_symbol, move_java_files and find_java_references to text search and replace, ' +
                 'list_java_code_actions and apply_java_code_action for quick fixes and generated code, ' +
                 'search_java_types to find classes by a part of their name, and get_java_source to look up the API of libraries and the JDK. ' +
@@ -41,6 +43,7 @@ export function createJavaMcpServer(): McpServer {
         },
     );
     registerDiagnosticsTool(server);
+    registerProjectsTool(server);
     registerFormatTool(server);
     registerTestRunnerTool(server);
     registerRefactorTools(server);

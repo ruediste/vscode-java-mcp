@@ -4,6 +4,7 @@ import * as z from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { describeProblems, updateDiagnostics } from './javaBuild';
 import { resolveFilePath } from './paths';
+import { describeNotImported } from './projects';
 
 export type SeverityFilter = 'error' | 'warning' | 'all';
 export type SeverityName = 'error' | 'warning' | 'info' | 'hint';
@@ -156,7 +157,7 @@ export function registerDiagnosticsTool(server: McpServer): void {
         },
         async ({ filePath, severity, source, maxResults, changedFiles, timeoutSeconds }) => {
             const files = [...changedFiles, ...(filePath ? [filePath] : [])].map(resolveFilePath);
-            const note = [await updateDiagnostics(files, timeoutSeconds * 1000), describeProblems(files)].filter(Boolean).join(' ');
+            const note = [await updateDiagnostics(files, timeoutSeconds * 1000), describeProblems(files), await describeNotImported(files)].filter(Boolean).join(' ');
             const report: DiagnosticsReport = collectJavaDiagnostics(vscode.languages.getDiagnostics(), {
                 filePath,
                 severity,

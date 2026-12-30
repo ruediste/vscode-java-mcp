@@ -55,6 +55,7 @@ suite('MCP HTTP server', () => {
             'get_java_source',
             'list_java_code_actions',
             'move_java_files',
+            'reload_java_projects',
             'rename_java_symbol',
             'run_java_tests',
             'search_java_types',
