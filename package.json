@@ -30,7 +30,10 @@
     "diagnostics",
     "refactoring",
     "junit",
-    "debugger"
+    "debugger",
+    "claude code",
+    "jdt ls",
+    "test runner"
   ],
   "main": "./out/src/extension.js",
   "activationEvents": [

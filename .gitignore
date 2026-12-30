@@ -2,3 +2,7 @@ node_modules/
 out/
 .vscode-test/
 *.vsix
+demo/target/
+demo/.classpath
+demo/.project
+demo/.settings/
