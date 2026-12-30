@@ -14,7 +14,7 @@ import { registerProjectsTool } from './tools/projects';
 import { registerRefactorTools } from './tools/refactorTools';
 import { registerTestRunnerTool } from './tools/testRunner';
 
-export const SERVER_VERSION = '0.5.2';
+export const SERVER_VERSION = '0.6.0';
 
 export interface McpServerOptions {
     port: number;
